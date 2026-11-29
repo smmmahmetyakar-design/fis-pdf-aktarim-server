@@ -49,7 +49,8 @@ modele bağlı değil, görüntü kabul eden herhangi bir Ollama modeli çalış
 | `VISION_MODEL` | `qwen3-vl:8b` | Kullanılacak görüntü modeli |
 | `DEFAULT_ENGINE` | `vision` | `vision` veya `regex` |
 | `VISION_TIMEOUT` | `300` | Fiş başına saniye cinsinden zaman aşımı |
-| `VISION_NUM_CTX` | `16384` | Model bağlam penceresi (küçük değer görüntüyü keser) |
+| `VISION_NUM_CTX` | `32768` | Model bağlam penceresi (küçük değer görüntüyü sessizce keser) |
+| `VISION_NUM_PREDICT` | `1500` | Üretilecek azami token (düşünen modelde JSON kesilmesin) |
 | `MAX_IMAGE_EDGE` | `1600` | Görüntü uzun kenarı bu boyuta küçültülür |
 | `PDF_DPI` | `200` | PDF sayfalarının rasterize çözünürlüğü |
 | `VISION_KEEP_ALIVE` | `30m` | Modelin GPU'da kalma süresi |
@@ -229,11 +230,12 @@ daha çıkarım başlamadan açık bir mesajla reddedilir.
   `VISION_KEEP_ALIVE` sayesinde sonraki fişler hızlıdır. Gerekirse
   `VISION_TIMEOUT` artırılır.
 
-### Model tutarları yanlış okuyor
+### Model tutarları yanlış okuyor veya alanları boş döndürüyor
 
-`VISION_NUM_CTX` çok küçükse görüntü sessizce kesilir ve model fişin yarısını
-görür. `MAX_IMAGE_EDGE` değerini büyütmek (ör. 2000) küçük puntoyu
-okunabilir yapar ama gecikmeyi artırır.
+Önce **Teşhis (ilk fiş)** düğmesini çalıştırın ve `stats.prompt_tokens`
+değerine bakın (yukarıdaki tablo). `VISION_NUM_CTX` çok küçükse görüntü
+sessizce kesilir ve model fişin yarısını görür. `MAX_IMAGE_EDGE` değerini
+büyütmek (ör. 2000) küçük puntoyu okunabilir yapar ama gecikmeyi artırır.
 
 ### OCR çalışmıyor (regex motoru)
 
@@ -244,6 +246,26 @@ okunabilir yapar ama gecikmeyi artırır.
 
 Çıktı her zaman UTF-8 BOM (`utf-8-sig`) ve `;` ayraçlı — Türkçe muhasebe
 yazılımlarıyla uyumlu.
+
+## Teşhis: vision motoru boş dönüyorsa
+
+Arayüzdeki **Teşhis (ilk fiş)** düğmesi (veya `POST /api/vision-test`) seçili
+ilk fişi modele gönderir ve her şeyi ham hâliyle gösterir: gönderilen ayarlar,
+modelin ham yanıtı, düşünme çıktısı, token sayaçları ve temizleyicilerin hangi
+değeri neden attığı.
+
+Boş sonucun üç farklı sebebi dışarıdan aynı görünür — görüntü modele hiç
+ulaşmadı, model gördü ama okuyamadı, ya da JSON temizleyicilerin reddettiği
+biçimde geldi. Ayıran şey **`stats.prompt_tokens`**:
+
+| Girdi tokeni | Anlamı |
+|---|---|
+| ~500 veya altı | Görüntü modele **hiç ulaşmamış** — sadece metin istemi okunmuş |
+| birkaç bin | Görüntü ulaşmış; sorun okumada veya biçimde |
+| `num_ctx`'e yakın | Bağlam dolmuş, görüntü kırpılmış — `VISION_NUM_CTX` artırın veya `MAX_IMAGE_EDGE` düşürün |
+
+Aynı sayaçlar normal çalıştırmada da atlama sebebine yazılır, yani bir fiş
+atlandığında sebebi tahmin etmek gerekmez.
 
 ## Veri doğrulama kuralları
 

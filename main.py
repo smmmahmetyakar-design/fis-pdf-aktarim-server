@@ -79,8 +79,13 @@ VISION_MODEL = os.getenv("VISION_MODEL", "qwen3-vl:8b")
 # call per page, so the per-call timeout has to be generous.
 VISION_TIMEOUT = int(os.getenv("VISION_TIMEOUT", "300"))
 # Images consume a lot of context. Too small a window silently truncates the
-# image tokens and the model "reads" a receipt it can only half see.
-VISION_NUM_CTX = int(os.getenv("VISION_NUM_CTX", "16384"))
+# image tokens and the model "reads" a receipt it can only half see - and a
+# model that was handed a truncated image answers with empty fields rather
+# than complaining, so this is raised well above what a receipt should need.
+VISION_NUM_CTX = int(os.getenv("VISION_NUM_CTX", "32768"))
+# The answer is a short JSON object, but a thinking-capable model can spend
+# its budget reasoning first; too small a cap truncates the JSON away.
+VISION_NUM_PREDICT = int(os.getenv("VISION_NUM_PREDICT", "1500"))
 # Phone photos are often 4000px+. Downscaling cuts latency a lot while
 # keeping thermal-receipt print legible; 1600px long edge is a good balance.
 MAX_IMAGE_EDGE = int(os.getenv("MAX_IMAGE_EDGE", "1600"))
@@ -615,8 +620,16 @@ class VisionExtractor:
 
     # -- the call ---------------------------------------------------------
 
-    def _call_ollama(self, b64_image: str) -> Tuple[Optional[str], Optional[str]]:
-        """POST one image to /api/chat. Returns (content, error)."""
+    def _call_ollama(self, b64_image: str) -> Tuple[Optional[Dict], Optional[str]]:
+        """
+        POST one image to /api/chat. Returns (full response dict, error).
+
+        The WHOLE response is returned, not just the text, because the token
+        counters in it are the only way to tell whether the model actually
+        received the image: a prompt of a few hundred tokens means the image
+        never reached it, while an image costs thousands. Diagnosing an
+        all-empty answer without that number is guesswork.
+        """
         payload = {
             "model": self.model,
             "messages": [{
@@ -629,7 +642,7 @@ class VisionExtractor:
             "options": {
                 "temperature": 0,
                 "num_ctx": VISION_NUM_CTX,
-                "num_predict": 600,
+                "num_predict": VISION_NUM_PREDICT,
             },
             "keep_alive": VISION_KEEP_ALIVE,
         }
@@ -661,12 +674,27 @@ class VisionExtractor:
             except ValueError:
                 return None, "Ollama yanıtı JSON değil"
 
-            content = (data.get('message') or {}).get('content', '')
-            if not content:
-                return None, f"Model boş yanıt verdi (done_reason={data.get('done_reason')})"
-            return content, None
+            return data, None
 
         return None, "Ollama çağrısı başarısız"
+
+    @staticmethod
+    def response_stats(data: Dict) -> Dict:
+        """
+        Pull the diagnostic counters out of an Ollama response.
+
+        prompt_eval_count is the important one: it counts the tokens the model
+        read, image included. A receipt image costs thousands of tokens, so a
+        few hundred here proves the image was dropped rather than misread.
+        """
+        message = data.get('message') or {}
+        return {
+            'prompt_tokens': data.get('prompt_eval_count'),
+            'output_tokens': data.get('eval_count'),
+            'done_reason': data.get('done_reason'),
+            'has_thinking': bool(message.get('thinking')),
+            'context_limit': VISION_NUM_CTX,
+        }
 
     @staticmethod
     def _parse_json(content: str) -> Tuple[Optional[Dict], Optional[str]]:
@@ -816,18 +844,26 @@ class VisionExtractor:
             meta['reason'] = f"Görüntü hazırlanamadı: {type(e).__name__}: {str(e)[:80]}"
             return None, meta
 
-        content, error = self._call_ollama(b64)
+        data, error = self._call_ollama(b64)
         meta['duration'] = round(time.time() - started, 1)
+        meta['image_bytes'] = int(len(b64) * 3 / 4)
 
         if error:
             meta['reason'] = error
             return None, meta
 
+        meta['stats'] = self.response_stats(data)
+        content = (data.get('message') or {}).get('content', '') or ''
         meta['raw_preview'] = re.sub(r'\s+', ' ', content)[:400]
+
+        if not content:
+            meta['reason'] = (
+                f"Model boş yanıt verdi. {self._stats_note(meta['stats'])}")
+            return None, meta
 
         parsed, parse_error = self._parse_json(content)
         if parse_error:
-            meta['reason'] = parse_error
+            meta['reason'] = f"{parse_error} {self._stats_note(meta['stats'])}"
             return None, meta
 
         meta['coklu_kdv'] = bool(parsed.get('coklu_kdv'))
@@ -842,8 +878,31 @@ class VisionExtractor:
         if getattr(self, '_last_dropped', None):
             meta['reason'] += (f" Okunan ama imkânsız olduğu için elenen alanlar: "
                                f"{', '.join(self._last_dropped)}.")
+        meta['reason'] += f" {self._stats_note(meta.get('stats') or {})}"
         meta['reason'] += f" Model yanıtı: \"{meta['raw_preview']}\""
         return None, meta
+
+    @staticmethod
+    def _stats_note(stats: Dict) -> str:
+        """One-line human-readable verdict on whether the image got through."""
+        prompt_tokens = stats.get('prompt_tokens')
+        parts = [f"Girdi {prompt_tokens if prompt_tokens is not None else '?'} token",
+                 f"çıktı {stats.get('output_tokens') if stats.get('output_tokens') is not None else '?'} token",
+                 f"bitiş={stats.get('done_reason')}"]
+        if stats.get('has_thinking'):
+            parts.append("model düşünme üretti")
+        note = ', '.join(parts) + '.'
+
+        if isinstance(prompt_tokens, int):
+            if prompt_tokens < 800:
+                note += (" DİKKAT: bu kadar az girdi tokeni görüntünün modele hiç "
+                         "ulaşmadığını gösterir (sadece metin istemi okunmuş).")
+            limit = stats.get('context_limit')
+            if isinstance(limit, int) and prompt_tokens >= limit * 0.95:
+                note += (f" DİKKAT: girdi bağlam sınırını ({limit}) doldurmuş, "
+                         f"görüntü kırpılmış olabilir - VISION_NUM_CTX artırın "
+                         f"veya MAX_IMAGE_EDGE düşürün.")
+        return note
 
 
 class ReceiptProcessor:
@@ -953,6 +1012,7 @@ class ReceiptProcessor:
                 'ocr_preview': meta.get('raw_preview', ''),
                 'duration': meta.get('duration'),
                 'coklu_kdv': meta.get('coklu_kdv', False),
+                'stats': meta.get('stats'),
             })
         else:
             self.skipped.append((label, meta.get('reason', 'Vision modeli alanları çıkaramadı')))
@@ -1791,6 +1851,107 @@ def _write_comparison_csv(processors: Dict[str, ReceiptProcessor],
     return filename
 
 
+@app.post("/api/vision-test")
+async def vision_test(files: List[UploadFile] = File(...)):
+    """
+    Diagnostic: send ONE image to the vision model and return everything -
+    the exact request settings, Ollama's raw answer, the token counters and
+    what each field cleaner made of the answer.
+
+    This exists because an all-empty extraction looks identical whether the
+    image never reached the model, the model saw it and read nothing, or the
+    JSON came back in a shape the cleaners rejected. The counters tell those
+    three apart.
+    """
+    _validate_uploads(files)
+
+    extractor = VisionExtractor()
+    status = await run_in_threadpool(extractor.check)
+    if not status['ok']:
+        return JSONResponse({'success': False, 'vision': status}, status_code=503)
+
+    upload = files[0]
+    content = await upload.read()
+
+    def run() -> Dict:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / (Path(upload.filename).name or 'test.jpg')
+            with open(path, 'wb') as f:
+                f.write(content)
+
+            if upload.filename.lower().endswith('.pdf'):
+                if not HAS_PDF:
+                    return {'error': 'PDF desteği yok'}
+                images = convert_from_path(str(path), dpi=PDF_DPI)
+                if not images:
+                    return {'error': 'PDF sayfası yok'}
+                image = images[0]
+            else:
+                image = Image.open(str(path))
+
+            original_size = image.size
+            b64 = extractor.encode_image(image)
+            started = time.time()
+            data, error = extractor._call_ollama(b64)
+            elapsed = round(time.time() - started, 1)
+
+            result: Dict = {
+                'file': upload.filename,
+                'duration': elapsed,
+                'request': {
+                    'model': extractor.model,
+                    'url': extractor.url,
+                    'num_ctx': VISION_NUM_CTX,
+                    'num_predict': VISION_NUM_PREDICT,
+                    'think_sent': extractor._send_think,
+                    'original_image_size': list(original_size),
+                    'sent_image_max_edge': MAX_IMAGE_EDGE,
+                    'sent_image_bytes': int(len(b64) * 3 / 4),
+                },
+            }
+
+            if error:
+                result['error'] = error
+                return result
+
+            raw_content = (data.get('message') or {}).get('content', '') or ''
+            thinking = (data.get('message') or {}).get('thinking') or ''
+            result['stats'] = extractor.response_stats(data)
+            result['verdict'] = extractor._stats_note(result['stats'])
+            result['raw_content'] = raw_content[:4000]
+            result['raw_thinking'] = thinking[:2000]
+
+            parsed, parse_error = extractor._parse_json(raw_content)
+            if parse_error:
+                result['parse_error'] = parse_error
+                return result
+
+            result['model_json'] = parsed
+            receipt, found, field_count = extractor._to_receipt(parsed)
+            result['cleaned_row'] = receipt
+            result['found_fields'] = found
+            result['field_count'] = field_count
+            result['valid'] = is_valid_receipt(found)
+            # Amounts the model answered that were impossible (zero/negative)
+            # and therefore not used. Reported separately because the
+            # reconciliation may afterwards put a CALCULATED value in the same
+            # cell, which would otherwise hide that the model's own answer was
+            # thrown away.
+            result['dropped_as_impossible'] = list(
+                getattr(extractor, '_last_dropped', []) or [])
+            # Which keys the model answered but the cleaners threw away, and
+            # why that happened - the step that is otherwise invisible.
+            rejected = {}
+            for model_key, column in MODEL_FIELD_MAP.items():
+                answered = parsed.get(model_key)
+                if answered not in (None, '') and column not in found:
+                    rejected[model_key] = answered
+            result['rejected_by_cleaners'] = rejected
+            return result
+
+    return JSONResponse({'success': True, 'result': await run_in_threadpool(run)})
+
+
 @app.get("/download/{filename}")
 async def download_csv(filename: str):
     """Download generated CSV file."""
@@ -2296,6 +2457,8 @@ HTML_TEMPLATE = """
             <button class="btn-process" id="processBtn" onclick="processFiles()">CSV'ye Çevir</button>
             <button class="btn-process" id="compareBtn" onclick="compareEngines()"
                     style="background:#5c6bc0">İki Motoru Karşılaştır</button>
+            <button class="btn-process" id="diagBtn" onclick="runDiagnostic()"
+                    style="background:#78909c">Teşhis (ilk fiş)</button>
             <button class="btn-clear" onclick="clearFiles()">Temizle</button>
         </div>
 
@@ -2325,6 +2488,14 @@ HTML_TEMPLATE = """
             <a id="downloadLink" class="download-btn" href="#">CSV'yi İndir</a>
         </div>
 
+        <div class="results" id="diagResults">
+            <h3>🔬 Vision Modeli Teşhisi</h3>
+            <div id="diagVerdict"></div>
+            <pre id="diagJson" style="background:#263238;color:#b2ccd6;padding:14px;
+                 border-radius:6px;font-size:11px;overflow-x:auto;max-height:520px;
+                 white-space:pre-wrap;word-break:break-word"></pre>
+        </div>
+
         <div class="results" id="cmpResults">
             <h3>⚖️ Motor Karşılaştırması</h3>
             <div id="cmpWarnings"></div>
@@ -2346,6 +2517,7 @@ HTML_TEMPLATE = """
         const loadingText = document.getElementById('loadingText');
         const results = document.getElementById('results');
         const cmpResults = document.getElementById('cmpResults');
+        const diagResults = document.getElementById('diagResults');
         const errorMessage = document.getElementById('errorMessage');
 
         let selectedFiles = [];
@@ -2417,6 +2589,7 @@ HTML_TEMPLATE = """
             errorMessage.style.display = 'none';
             results.classList.remove('show');
             cmpResults.classList.remove('show');
+            diagResults.classList.remove('show');
         }
 
         function updateFileList() {
@@ -2434,6 +2607,7 @@ HTML_TEMPLATE = """
 
             processBtn.disabled = selectedFiles.length === 0;
             compareBtn.disabled = selectedFiles.length === 0;
+            document.getElementById('diagBtn').disabled = selectedFiles.length === 0;
         }
 
         function removeFile(index) {
@@ -2448,6 +2622,7 @@ HTML_TEMPLATE = """
             updateFileList();
             results.classList.remove('show');
             cmpResults.classList.remove('show');
+            diagResults.classList.remove('show');
             errorMessage.style.display = 'none';
         }
 
@@ -2523,6 +2698,75 @@ HTML_TEMPLATE = """
                 }
 
                 showComparison(await response.json());
+
+            } catch (error) {
+                showError(error.message);
+            } finally {
+                loading.classList.remove('show');
+            }
+        }
+
+        async function runDiagnostic() {
+            if (selectedFiles.length === 0) {
+                showError('Lütfen dosya seçin');
+                return;
+            }
+
+            loadingText.textContent = 'İlk fiş teşhis için modele gönderiliyor...';
+            loading.classList.add('show');
+            errorMessage.style.display = 'none';
+            results.classList.remove('show');
+            cmpResults.classList.remove('show');
+
+            try {
+                const formData = new FormData();
+                formData.append('files', selectedFiles[0]);
+
+                const response = await fetch('/api/vision-test', {
+                    method: 'POST',
+                    body: formData
+                });
+
+                const data = await response.json();
+                if (!response.ok && !data.result) {
+                    const detail = data.detail
+                        || (data.vision && data.vision.message)
+                        || 'Teşhis başarısız';
+                    throw new Error(detail);
+                }
+
+                const result = data.result || {};
+                const verdict = document.getElementById('diagVerdict');
+                let html = '';
+                if (result.error) {
+                    html += '<div class="note">❌ ' + escapeHtml(result.error) + '</div>';
+                }
+                if (result.verdict) {
+                    const alarm = result.verdict.indexOf('DİKKAT') !== -1;
+                    html += '<div class="note"' + (alarm ? '' :
+                        ' style="background:#e8f5e9;border-left-color:#4CAF50;color:#2e7d32"')
+                        + '>' + escapeHtml(result.verdict) + '</div>';
+                }
+                if (result.valid === true) {
+                    html += '<div class="note" style="background:#e8f5e9;'
+                         + 'border-left-color:#4CAF50;color:#2e7d32">✓ Bu fiş geçerli bir '
+                         + 'satır üretiyor (' + result.field_count + '/9 alan).</div>';
+                } else if (result.field_count !== undefined) {
+                    html += '<div class="note">⚠️ Bu fiş geçerli satır üretmiyor ('
+                         + result.field_count + '/9 alan).</div>';
+                }
+                if ((result.dropped_as_impossible || []).length) {
+                    html += '<div class="note">Elenen imkânsız tutarlar: '
+                         + escapeHtml(result.dropped_as_impossible.join(', ')) + '</div>';
+                }
+                if (Object.keys(result.rejected_by_cleaners || {}).length) {
+                    html += '<div class="note">Modelin verdiği ama reddedilen değerler: '
+                         + escapeHtml(JSON.stringify(result.rejected_by_cleaners)) + '</div>';
+                }
+                verdict.innerHTML = html;
+                document.getElementById('diagJson').textContent =
+                    JSON.stringify(data.result || data, null, 2);
+                diagResults.classList.add('show');
 
             } catch (error) {
                 showError(error.message);

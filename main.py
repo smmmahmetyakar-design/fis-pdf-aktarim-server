@@ -85,7 +85,7 @@ VISION_TIMEOUT = int(os.getenv("VISION_TIMEOUT", "300"))
 VISION_NUM_CTX = int(os.getenv("VISION_NUM_CTX", "32768"))
 # The answer is a short JSON object, but a thinking-capable model can spend
 # its budget reasoning first; too small a cap truncates the JSON away.
-VISION_NUM_PREDICT = int(os.getenv("VISION_NUM_PREDICT", "1500"))
+VISION_NUM_PREDICT = int(os.getenv("VISION_NUM_PREDICT", "2500"))
 # Phone photos are often 4000px+. Downscaling cuts latency a lot while
 # keeping thermal-receipt print legible; 1600px long edge is a good balance.
 MAX_IMAGE_EDGE = int(os.getenv("MAX_IMAGE_EDGE", "1600"))
@@ -511,6 +511,9 @@ class VisionExtractor:
         # support the flag at all reject the request, so the first rejection
         # disables it for the rest of the batch instead of failing 50 files.
         self._send_think = True
+        # Request variant that last produced a usable row (see _attempt_plan).
+        self._preferred: Optional[Dict] = None
+        self._last_dropped: List[str] = []
 
     # -- availability ----------------------------------------------------
 
@@ -620,7 +623,8 @@ class VisionExtractor:
 
     # -- the call ---------------------------------------------------------
 
-    def _call_ollama(self, b64_image: str) -> Tuple[Optional[Dict], Optional[str]]:
+    def _call_ollama(self, b64_image: str, use_format: bool = True,
+                     num_predict: Optional[int] = None) -> Tuple[Optional[Dict], Optional[str]]:
         """
         POST one image to /api/chat. Returns (full response dict, error).
 
@@ -638,14 +642,15 @@ class VisionExtractor:
                 "images": [b64_image],
             }],
             "stream": False,
-            "format": VISION_SCHEMA,
             "options": {
                 "temperature": 0,
                 "num_ctx": VISION_NUM_CTX,
-                "num_predict": VISION_NUM_PREDICT,
+                "num_predict": num_predict or VISION_NUM_PREDICT,
             },
             "keep_alive": VISION_KEEP_ALIVE,
         }
+        if use_format:
+            payload["format"] = VISION_SCHEMA
         if self._send_think:
             payload["think"] = False
 
@@ -844,43 +849,93 @@ class VisionExtractor:
             meta['reason'] = f"Görüntü hazırlanamadı: {type(e).__name__}: {str(e)[:80]}"
             return None, meta
 
-        data, error = self._call_ollama(b64)
-        meta['duration'] = round(time.time() - started, 1)
         meta['image_bytes'] = int(len(b64) * 3 / 4)
 
-        if error:
-            meta['reason'] = error
-            return None, meta
+        # Measured on this hardware with qwen3-vl:8b: the model reads a receipt
+        # correctly, but it also produces ~900 tokens of thinking, and a
+        # schema-constrained answer that runs out of budget comes back as the
+        # shortest object the schema allows - all nine fields empty, with no
+        # error anywhere. So a barren answer is retried with a bigger budget
+        # and then without the schema at all, which is the shape that
+        # demonstrably produced a complete answer on this setup.
+        attempts = self._attempt_plan()
+        last_reason = None
 
-        meta['stats'] = self.response_stats(data)
-        content = (data.get('message') or {}).get('content', '') or ''
-        meta['raw_preview'] = re.sub(r'\s+', ' ', content)[:400]
+        for step in attempts:
+            data, error = self._call_ollama(b64, use_format=step['use_format'],
+                                            num_predict=step['num_predict'])
+            if error:
+                # A transport or HTTP failure won't be fixed by changing the
+                # generation settings - stop rather than burn GPU time.
+                meta['duration'] = round(time.time() - started, 1)
+                meta['reason'] = error
+                return None, meta
 
-        if not content:
-            meta['reason'] = (
-                f"Model boş yanıt verdi. {self._stats_note(meta['stats'])}")
-            return None, meta
+            stats = self.response_stats(data)
+            meta['stats'] = stats
+            meta['attempt'] = step['tag']
+            content = (data.get('message') or {}).get('content', '') or ''
+            meta['raw_preview'] = re.sub(r'\s+', ' ', content)[:400]
 
-        parsed, parse_error = self._parse_json(content)
-        if parse_error:
-            meta['reason'] = f"{parse_error} {self._stats_note(meta['stats'])}"
-            return None, meta
+            parsed = None
+            if content:
+                parsed, parse_error = self._parse_json(content)
+                if parse_error:
+                    last_reason = f"{parse_error} {self._stats_note(stats)}"
+            else:
+                last_reason = f"Model boş yanıt verdi. {self._stats_note(stats)}"
 
-        meta['coklu_kdv'] = bool(parsed.get('coklu_kdv'))
-        receipt, found, field_count = self._to_receipt(parsed)
-        meta['field_count'] = field_count
+            if parsed is not None:
+                meta['coklu_kdv'] = bool(parsed.get('coklu_kdv'))
+                receipt, found, field_count = self._to_receipt(parsed)
+                meta['field_count'] = field_count
 
-        if is_valid_receipt(found):
-            return receipt, meta
+                if is_valid_receipt(found):
+                    # Remember what worked so the rest of the batch starts here
+                    # instead of paying for the failed attempts on every file.
+                    self._preferred = step
+                    meta['duration'] = round(time.time() - started, 1)
+                    return receipt, meta
 
-        missing = [f for f in CSV_HEADERS if f not in found]
-        meta['reason'] = f"{field_count}/9 alan bulundu. Eksik: {', '.join(missing)}."
+                if field_count > 0:
+                    # The model read SOMETHING - a different budget or a
+                    # dropped schema won't conjure the missing fields.
+                    break
+
+                missing = [f for f in CSV_HEADERS if f not in found]
+                last_reason = (f"{field_count}/9 alan bulundu. "
+                               f"Eksik: {', '.join(missing)}. {self._stats_note(stats)}")
+
+        meta['duration'] = round(time.time() - started, 1)
+
+        reason = last_reason or "Model kullanılabilir bir yanıt vermedi."
         if getattr(self, '_last_dropped', None):
-            meta['reason'] += (f" Okunan ama imkânsız olduğu için elenen alanlar: "
-                               f"{', '.join(self._last_dropped)}.")
-        meta['reason'] += f" {self._stats_note(meta.get('stats') or {})}"
-        meta['reason'] += f" Model yanıtı: \"{meta['raw_preview']}\""
+            reason += (f" Okunan ama imkânsız olduğu için elenen alanlar: "
+                       f"{', '.join(self._last_dropped)}.")
+        meta['reason'] = f"{reason} Model yanıtı: \"{meta['raw_preview']}\""
         return None, meta
+
+    def _attempt_plan(self) -> List[Dict]:
+        """
+        The request variants to try, in order, until one yields a usable row.
+
+        Whichever variant last succeeded is tried first, so a batch pays the
+        exploration cost once rather than per receipt.
+        """
+        schema_normal = {'use_format': True, 'num_predict': VISION_NUM_PREDICT,
+                         'tag': 'şema'}
+        schema_wide = {'use_format': True, 'num_predict': VISION_NUM_PREDICT * 2,
+                       'tag': 'şema + geniş bütçe'}
+        # No schema: the model writes the JSON itself, guided by the prompt,
+        # and _parse_json() salvages it. Measured to work on this setup.
+        no_schema = {'use_format': False, 'num_predict': VISION_NUM_PREDICT * 2,
+                     'tag': 'şemasız'}
+
+        plan = [schema_normal, schema_wide, no_schema]
+        preferred = getattr(self, '_preferred', None)
+        if preferred in plan:
+            plan = [preferred] + [s for s in plan if s is not preferred]
+        return plan
 
     @staticmethod
     def _stats_note(stats: Dict) -> str:

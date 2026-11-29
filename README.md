@@ -50,7 +50,7 @@ modele bağlı değil, görüntü kabul eden herhangi bir Ollama modeli çalış
 | `DEFAULT_ENGINE` | `vision` | `vision` veya `regex` |
 | `VISION_TIMEOUT` | `300` | Fiş başına saniye cinsinden zaman aşımı |
 | `VISION_NUM_CTX` | `32768` | Model bağlam penceresi (küçük değer görüntüyü sessizce keser) |
-| `VISION_NUM_PREDICT` | `1500` | Üretilecek azami token (düşünen modelde JSON kesilmesin) |
+| `VISION_NUM_PREDICT` | `2500` | Üretilecek azami token (düşünen modelde JSON kesilmesin) |
 | `MAX_IMAGE_EDGE` | `1600` | Görüntü uzun kenarı bu boyuta küçültülür |
 | `PDF_DPI` | `200` | PDF sayfalarının rasterize çözünürlüğü |
 | `VISION_KEEP_ALIVE` | `30m` | Modelin GPU'da kalma süresi |
@@ -246,6 +246,27 @@ büyütmek (ör. 2000) küçük puntoyu okunabilir yapar ama gecikmeyi artırır
 
 Çıktı her zaman UTF-8 BOM (`utf-8-sig`) ve `;` ayraçlı — Türkçe muhasebe
 yazılımlarıyla uyumlu.
+
+## Boş yanıta karşı otomatik kurtarma
+
+`qwen3-vl:8b` bir fişi doğru okuyor ama aynı zamanda ~900 token "düşünme"
+üretiyor. JSON şeması kısıtı altında üretim bütçesi tükenirse model şemaya
+uygun **en kısa** nesneyi döndürür: dokuz alan da boş, hiçbir yerde hata yok.
+Dışarıdan bu, modelin fişi hiç okuyamamasıyla aynı görünür.
+
+Bu yüzden vision motoru tek denemede pes etmiyor. Bir fiş hiç alan üretmezse
+sırayla şunları dener:
+
+1. JSON şeması + normal bütçe
+2. JSON şeması + iki kat bütçe
+3. **Şemasız** — modelin JSON'u kendisi yazar, istem yönlendirir, yanıt
+   ayrıştırılarak kurtarılır (bu kurulumda tam ve doğru cevap verdiği ölçülen
+   biçim budur)
+
+Model bir şey okuduysa (en az bir alan dolu) tekrar denenmez — farklı bütçe
+eksik alanları yoktan var etmez. İşe yarayan biçim hatırlanır, böylece 50
+dosyalık bir partide bu arama bedeli bir kez ödenir, her fişte değil. Hangi
+biçimin çalıştığı çıkarım notlarında yazar.
 
 ## Teşhis: vision motoru boş dönüyorsa
 

@@ -59,6 +59,7 @@ yüzden 16384'te kaldı, kodda 32768 yazdığı hâlde.
 | `MAX_IMAGE_EDGE` | `1600` | Görüntü uzun kenarı bu boyuta küçültülür |
 | `PDF_DPI` | `200` | PDF sayfalarının rasterize çözünürlüğü |
 | `VISION_KEEP_ALIVE` | `30m` | Modelin GPU'da kalma süresi |
+| `AMOUNT_THOUSANDS_SEP` | (boş) | CSV'de binlik ayracı; `.` yaparsanız `5.000,00` yazar |
 
 ## Çıktı biçimi
 
@@ -70,6 +71,12 @@ EVRAK TARİHİ;EVRAK NO;TCKN/VKN;SOYADI ÜNVAN;ADI DEVAMI;TUTAR;KDV ORANI;KDV TU
 ```
 
 Tutarlar Türk biçiminde (ondalık virgül), tarih GG/AA/YYYY.
+
+Tutarlar **binlik ayracı olmadan** yazılır (`5000,00`), çünkü binlik noktasını
+ondalık nokta sanan bir içe aktarım bir büyüklük mertebesi hata demektir.
+Muhasebe programınız `5.000,00` biçimini istiyorsa `AMOUNT_THOUSANDS_SEP=.`
+ile açabilirsiniz. Önemli olan tutarlılık: bir satırda daha önce `5000,00` ile
+`5.000,00` yan yana çıkabiliyordu, artık hepsi tek biçimde.
 
 ## Doğruluk karşılaştırması
 
@@ -269,12 +276,18 @@ yazın (`foto.jpg (fiş 1/3)`).
 uygun **en kısa** nesneyi döndürür: dokuz alan da boş, hiçbir yerde hata yok.
 Dışarıdan bu, modelin fişi hiç okuyamamasıyla aynı görünür.
 
-Bu yüzden vision motoru tek denemede pes etmiyor. Bir fiş hiç alan üretmezse
-sırayla şunları dener:
+`think: false` API parametresi bu modelde **dinlenmiyor** (ölçüldü:
+`think_sent=true` iken yanıt yine ~2500 token düşünme taşıyordu). Qwen3
+ailesinin istem içi anahtarı `/no_think` bu yüzden ilk denemede kullanılıyor;
+desteklenmeyen bir modelde yok sayılan bir kelimeden ibaret kalır.
 
-1. JSON şeması + normal bütçe
-2. JSON şeması + iki kat bütçe
-3. **Şemasız** — modelin JSON'u kendisi yazar, istem yönlendirir, yanıt
+Bir fiş hiç alan üretmezse sırayla şunlar denenir:
+
+1. **`/no_think` + JSON şeması** — hızlı yol; düşünme kapanırsa model yalnızca
+   JSON yazar (yüzlerce token), binlerce token düşünmez
+2. JSON şeması + normal bütçe
+3. JSON şeması + iki kat bütçe
+4. **Şemasız** — modelin JSON'u kendisi yazar, istem yönlendirir, yanıt
    ayrıştırılarak kurtarılır (bu kurulumda tam ve doğru cevap verdiği ölçülen
    biçim budur)
 

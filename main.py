@@ -96,6 +96,9 @@ DEFAULT_ENGINE = os.getenv("DEFAULT_ENGINE", "vision")
 # Keep the model resident between receipts so a 50-file batch doesn't pay
 # the model load cost on every single call.
 VISION_KEEP_ALIVE = os.getenv("VISION_KEEP_ALIVE", "30m")
+# Thousands separator in the exported CSV. Empty (the default) writes
+# "5000,00"; set it to "." for "5.000,00" if the accounting software wants it.
+AMOUNT_THOUSANDS_SEP = os.getenv("AMOUNT_THOUSANDS_SEP", "")
 
 ENGINES = ("regex", "vision")
 
@@ -418,6 +421,33 @@ def reconcile_amounts(receipt: Dict[str, str], found_fields: List[str],
     return added
 
 
+def canonicalize_amounts(receipt: Dict[str, str]) -> None:
+    """
+    Write every amount in ONE format, so a row never mixes styles.
+
+    A real row came out as TUTAR "5000,00" next to TOPLAM TUTAR "5.000,00" -
+    the same number written two ways, because a regex-matched value keeps the
+    receipt's own punctuation while a calculated one is formatted from a
+    float. Accounting software reading a thousands dot as a decimal point is
+    an order-of-magnitude error, so the separator is dropped by default and
+    only added back if AMOUNT_THOUSANDS_SEP asks for it.
+    """
+    for field in ('TUTAR', 'KDV TUTARI', 'TOPLAM TUTAR'):
+        raw = receipt.get(field)
+        if not raw:
+            continue
+        try:
+            value = parse_turkish_amount(raw)
+        except (ValueError, AttributeError):
+            continue
+        if AMOUNT_THOUSANDS_SEP:
+            whole, _, decimals = f"{value:,.2f}".partition('.')
+            whole = whole.replace(',', AMOUNT_THOUSANDS_SEP)
+            receipt[field] = f"{whole},{decimals}"
+        else:
+            receipt[field] = f"{value:.2f}".replace('.', ',')
+
+
 def is_valid_receipt(found_fields: List[str]) -> bool:
     """
     Consider a receipt valid if the core identifying fields are present:
@@ -517,6 +547,13 @@ KURALLAR:
 5. Görüntüdeki her fiş için listeye bir nesne ekle. Bir fişin alanlarını
    okuyamıyorsan bile o fişi listeye ekle, okuyamadığın alanları boş bırak.
 6. Uzun uzun düşünme, doğrudan JSON'u yaz. Sadece JSON döndür, başka açıklama yazma."""
+
+# Qwen3-family soft switch. The `think: false` API parameter is NOT honoured
+# by this model (measured: think_sent=true yet the answer still carried ~2500
+# tokens of reasoning, which exhausted the budget before any JSON was written).
+# This prompt token is the supported way to turn reasoning off for a turn; on
+# a model that doesn't know it, it is just an ignored word.
+NO_THINK_PROMPT = VISION_PROMPT + "\n\n/no_think"
 
 
 class VisionExtractor:
@@ -646,7 +683,8 @@ class VisionExtractor:
     # -- the call ---------------------------------------------------------
 
     def _call_ollama(self, b64_image: str, use_format: bool = True,
-                     num_predict: Optional[int] = None) -> Tuple[Optional[Dict], Optional[str]]:
+                     num_predict: Optional[int] = None,
+                     no_think: bool = False) -> Tuple[Optional[Dict], Optional[str]]:
         """
         POST one image to /api/chat. Returns (full response dict, error).
 
@@ -660,7 +698,7 @@ class VisionExtractor:
             "model": self.model,
             "messages": [{
                 "role": "user",
-                "content": VISION_PROMPT,
+                "content": NO_THINK_PROMPT if no_think else VISION_PROMPT,
                 "images": [b64_image],
             }],
             "stream": False,
@@ -848,6 +886,7 @@ class VisionExtractor:
         # Same arithmetic reconciliation the regex engine gets, so a model
         # that read only the total and the rate still yields a full row.
         field_count += reconcile_amounts(receipt, found)
+        canonicalize_amounts(receipt)
         return receipt, found, field_count
 
     # -- public API -------------------------------------------------------
@@ -889,7 +928,8 @@ class VisionExtractor:
 
         for step in attempts:
             data, error = self._call_ollama(b64, use_format=step['use_format'],
-                                            num_predict=step['num_predict'])
+                                            num_predict=step['num_predict'],
+                                            no_think=step.get('no_think', False))
             if error:
                 # A transport or HTTP failure won't be fixed by changing the
                 # generation settings - stop rather than burn GPU time.
@@ -1000,16 +1040,23 @@ class VisionExtractor:
         Whichever variant last succeeded is tried first, so a batch pays the
         exploration cost once rather than per receipt.
         """
+        # Fast path first: with reasoning switched off the model writes only
+        # the JSON (a few hundred tokens) instead of thinking for thousands,
+        # which is the difference between seconds and a minute per receipt.
+        # The budget is the same either way - num_predict is a cap, not a
+        # target, so a short answer costs nothing extra.
+        quick = {'use_format': True, 'num_predict': VISION_NUM_PREDICT,
+                 'no_think': True, 'tag': '/no_think + şema'}
         schema_normal = {'use_format': True, 'num_predict': VISION_NUM_PREDICT,
-                         'tag': 'şema'}
+                         'no_think': False, 'tag': 'şema'}
         schema_wide = {'use_format': True, 'num_predict': VISION_NUM_PREDICT * 2,
-                       'tag': 'şema + geniş bütçe'}
+                       'no_think': False, 'tag': 'şema + geniş bütçe'}
         # No schema: the model writes the JSON itself, guided by the prompt,
         # and _parse_json() salvages it. Measured to work on this setup.
         no_schema = {'use_format': False, 'num_predict': VISION_NUM_PREDICT * 2,
-                     'tag': 'şemasız'}
+                     'no_think': False, 'tag': 'şemasız'}
 
-        plan = [schema_normal, schema_wide, no_schema]
+        plan = [quick, schema_normal, schema_wide, no_schema]
         preferred = getattr(self, '_preferred', None)
         if preferred in plan:
             plan = [preferred] + [s for s in plan if s is not preferred]
@@ -1439,6 +1486,7 @@ class ReceiptProcessor:
         self._last_dropped = dropped
         field_count -= len(dropped)
         field_count += reconcile_amounts(receipt, found_fields, direct_kdv_amount)
+        canonicalize_amounts(receipt)
 
         if is_valid_receipt(found_fields):
             return receipt, field_count, found_fields

@@ -538,6 +538,18 @@ def canonicalize_amounts(receipt: Dict[str, str]) -> None:
             receipt[field] = f"{value:.2f}".replace('.', ',')
 
 
+def is_unrepairable(note: Optional[str]) -> bool:
+    """
+    True when enforce_consistency() could not decide which number was misread.
+
+    Such a row is NOT exported. A row that contradicts itself is a wrong
+    matrah waiting to enter the ledger, and a missing row the accountant
+    types in by hand is the cheaper mistake. The reason travels with the
+    skipped file so it is visible without opening the web interface.
+    """
+    return bool(note) and note.startswith('DİKKAT')
+
+
 def is_valid_receipt(found_fields: List[str]) -> bool:
     """
     Consider a receipt valid if the core identifying fields are present:
@@ -1062,20 +1074,42 @@ class VisionExtractor:
                 any_coklu = False
 
                 notes: List[str] = []
+                rejected: List[str] = []
+                seen: set = set()
                 for answer in answers:
                     receipt, found, field_count = self._to_receipt(answer)
+                    note = getattr(self, '_last_note', None)
+                    if is_unrepairable(note):
+                        rejected.append(f"{receipt.get('SOYADI ÜNVAN', '?')}: {note}")
+                        continue
                     if is_valid_receipt(found):
+                        # A weaker model asked for several receipts sometimes
+                        # repeats one of them instead of reading the next:
+                        # the same EVRAK NO and the same total appearing twice
+                        # in ONE photo is a copy, not two receipts.
+                        fingerprint = (receipt.get('EVRAK NO', ''),
+                                       receipt.get('TOPLAM TUTAR', ''),
+                                       receipt.get('SOYADI ÜNVAN', ''))
+                        if fingerprint in seen:
+                            rejected.append(
+                                f"{receipt.get('SOYADI ÜNVAN', '?')}: aynı fiş "
+                                f"(evrak no {fingerprint[0]}, toplam {fingerprint[1]}) "
+                                f"bu fotoğrafta ikinci kez döndürüldü - "
+                                f"model fişi kopyalamış, satır atlandı.")
+                            continue
+                        seen.add(fingerprint)
                         rows.append(receipt)
                         total_fields += field_count
                         any_coklu = any_coklu or bool(answer.get('coklu_kdv'))
-                        if getattr(self, '_last_note', None):
-                            notes.append(f"{receipt.get('SOYADI ÜNVAN', '')}: {self._last_note}")
+                        if note:
+                            notes.append(f"{receipt.get('SOYADI ÜNVAN', '')}: {note}")
 
                 if rows:
                     # Remember what worked so the rest of the batch starts here
                     # instead of paying for the failed attempts on every file.
                     self._preferred = step
                     meta['notes'] = notes
+                    meta['rejected'] = rejected
                     meta['count'] = len(rows)
                     meta['field_count'] = total_fields
                     meta['coklu_kdv'] = any_coklu
@@ -1289,8 +1323,12 @@ class ReceiptProcessor:
         if meta.get('duration'):
             self.total_duration += meta['duration']
 
+        for rejected in (meta.get('rejected') or []):
+            self.skipped.append((label, rejected))
+
         if not receipts:
-            self.skipped.append((label, meta.get('reason', 'Vision modeli alanları çıkaramadı')))
+            if not meta.get('rejected'):
+                self.skipped.append((label, meta.get('reason', 'Vision modeli alanları çıkaramadı')))
             return
 
         # One photo often holds several receipts; each becomes its own CSV row
@@ -1346,6 +1384,10 @@ class ReceiptProcessor:
                 'ocr_preview': text_preview
             })
         else:
+            if is_unrepairable(getattr(self, '_last_note', None)):
+                self.skipped.append((label, self._last_note))
+                return
+
             missing = [f for f in CSV_HEADERS if f not in found_fields]
             reason = f"{field_count}/9 alan bulundu. Eksik: {', '.join(missing)}."
             if getattr(self, '_last_dropped', None):
@@ -1600,6 +1642,9 @@ class ReceiptProcessor:
             field_count += 1
         self._last_note = enforce_consistency(receipt)
         canonicalize_amounts(receipt)
+
+        if is_unrepairable(self._last_note):
+            return None, field_count, found_fields
 
         if is_valid_receipt(found_fields):
             return receipt, field_count, found_fields

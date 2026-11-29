@@ -60,6 +60,8 @@ def post(path, payload, timeout=600):
 
 
 MODEL = sys.argv[1] if len(sys.argv) > 1 else main.VISION_MODEL
+# /api/show "thinking" alaninda string seviye bildiriliyorsa doldurulur.
+THINK_LEVELS: list = []
 
 
 def run(name, b64, prompt, think=None):
@@ -125,6 +127,14 @@ def main_():
                  if "thinking" in caps else "   <-- düşünme yok, hızlı"))
         if "vision" not in caps and caps:
             print("UYARI         : bu model görüntü okuyamıyor!")
+        thinking_meta = details.get("thinking")
+        if thinking_meta:
+            print(f"Düşünme ayarı : {thinking_meta}")
+            for value in (thinking_meta.get("values") or []):
+                if isinstance(value, str):
+                    THINK_LEVELS.append(value)
+            if THINK_LEVELS:
+                print(f"                seviyeler denenecek: {', '.join(THINK_LEVELS)}")
     except Exception as e:
         print(f"Yetenekler    : alınamadı ({type(e).__name__})")
     print(f"num_ctx       : {main.VISION_NUM_CTX}")
@@ -149,6 +159,13 @@ def main_():
     results["düz"] = run("1 düz", b64, main.VISION_PROMPT)
     results["/no_think"] = run("2 /no_think", b64, main.NO_THINK_PROMPT)
     results["think=false"] = run("3 think=false", b64, main.VISION_PROMPT, think=False)
+    # Bazi modeller dusunmeyi acip kapamak yerine SEVIYE kabul eder; kisa
+    # dusunme hem dogrulugu korur hem sureyi dusurebilir.
+    for index, level in enumerate(THINK_LEVELS, start=4):
+        if level in ("false", "true"):
+            continue
+        results[f"think={level}"] = run(f"{index} think={level}", b64,
+                                        main.VISION_PROMPT, think=level)
 
     print("=" * 78)
     usable = {k: v for k, v in results.items() if v is not None}

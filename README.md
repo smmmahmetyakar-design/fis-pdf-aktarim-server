@@ -384,3 +384,17 @@ altında gösterilir.
 Ünvan 50 karakteri aşarsa kesilmez: kelime sınırından bölünüp devamı ADI
 DEVAMI kolonuna taşınır. ("MEHMETÇIK VAKFI TURİZM PETROL İNŞAAT SAGLIK GIDA V"
 diye kesilen ünvanın devamı artık kayıp değil.)
+
+## Deftere yanlış satır girmesini engelleyen kurallar
+
+İki durumda satır CSV'ye **hiç yazılmaz**, "atlanmış" listesine sebebiyle
+birlikte düşer:
+
+- **Kendi içinde çelişen satır.** TUTAR + KDV ≠ TOPLAM ve KDV oranı hangi
+  ikilinin doğru olduğunu söylemiyorsa, hangi sayının yanlış okunduğu
+  bilinemez. Tahmin edip deftere yanlış matrah yazmaktansa satır atlanır.
+  (Onarılabiliyorsa onarılır ve yapılan düzeltme arayüzde gösterilir.)
+- **Modelin kopyaladığı fiş.** Aynı fotoğrafta aynı evrak no + aynı toplam +
+  aynı ünvan ikinci kez dönerse bu iki fiş değil, bir fişin kopyasıdır.
+  Zayıf modeller çoklu fiş istendiğinde sıradaki fişi okumak yerine öncekini
+  tekrarlayabiliyor. Farklı fotoğraflardaki aynı evrak no etkilenmez.

@@ -16,6 +16,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy application files
 COPY main.py .
+# Teşhis betiği: docker exec fis-pdf-aktarim python3 /app/hiz_testi.py
+COPY hiz_testi.py .
 
 # Create temp directories
 RUN mkdir -p /tmp/fis-uploads /tmp/fis-outputs

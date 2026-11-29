@@ -421,6 +421,96 @@ def reconcile_amounts(receipt: Dict[str, str], found_fields: List[str],
     return added
 
 
+def enforce_consistency(receipt: Dict[str, str]) -> Optional[str]:
+    """
+    Catch a row whose own numbers contradict each other and rebuild it.
+
+    A real extraction came back as TUTAR 5437 + KDV 833 = 6270 against a
+    TOPLAM of 5000. Nothing in the reconciliation noticed, because all four
+    fields were present, so a wrong matrah would have gone straight into the
+    ledger. When the three amounts don't add up, whichever PAIR agrees with
+    the KDV rate is believed and the odd one out is recomputed:
+
+      - KDV ~= TUTAR * oran        -> the base is right, fix TOPLAM
+      - KDV ~= TOPLAM - TOPLAM/(1+oran) -> the inclusive total is right, fix TUTAR
+        (this is the 5437 case: 5000 inclusive at 20% gives exactly 833,33)
+
+    Returns a note describing the correction, or None if nothing was changed.
+    """
+    try:
+        tutar = parse_turkish_amount(receipt['TUTAR']) if receipt.get('TUTAR') else None
+        toplam = parse_turkish_amount(receipt['TOPLAM TUTAR']) if receipt.get('TOPLAM TUTAR') else None
+        kdv = parse_turkish_amount(receipt['KDV TUTARI']) if receipt.get('KDV TUTARI') else None
+        rate = None
+        if receipt.get('KDV ORANI'):
+            rate = float(str(receipt['KDV ORANI']).replace('%', '').replace(',', '.'))
+    except (ValueError, AttributeError, TypeError):
+        return None
+
+    if None in (tutar, toplam, kdv) or not toplam:
+        return None
+
+    # Already adds up - nothing to do.
+    if abs(tutar + kdv - toplam) <= 0.02:
+        return None
+
+    if rate is None or rate <= 0:
+        return None
+
+    tolerance = max(0.05, toplam * 0.01)
+
+    kdv_from_base = round(tutar * rate / 100, 2)
+    base_from_total = round(toplam / (1 + rate / 100), 2)
+    kdv_from_total = round(toplam - base_from_total, 2)
+
+    base_agrees = abs(kdv - kdv_from_base) <= tolerance
+    total_agrees = abs(kdv - kdv_from_total) <= tolerance
+
+    def fmt(value):
+        return f"{value:.2f}".replace('.', ',')
+
+    if total_agrees and not base_agrees:
+        old = receipt['TUTAR']
+        receipt['TUTAR'] = fmt(base_from_total)
+        receipt['KDV TUTARI'] = fmt(kdv_from_total)
+        return (f"TUTAR {old} ile TOPLAM {receipt['TOPLAM TUTAR']} ve %{rate:g} KDV "
+                f"birbirini tutmuyordu; KDV dahil toplamdan matrah yeniden "
+                f"hesaplandı ({receipt['TUTAR']}).")
+
+    if base_agrees and not total_agrees:
+        old = receipt['TOPLAM TUTAR']
+        receipt['TOPLAM TUTAR'] = fmt(round(tutar + kdv, 2))
+        return (f"TOPLAM {old} matrah ve KDV ile tutmuyordu; "
+                f"TUTAR + KDV olarak düzeltildi ({receipt['TOPLAM TUTAR']}).")
+
+    return (f"DİKKAT: TUTAR {receipt['TUTAR']} + KDV {receipt['KDV TUTARI']} "
+            f"= {fmt(tutar + kdv)}, ama TOPLAM {receipt['TOPLAM TUTAR']}. "
+            f"Hangisinin yanlış okunduğu belirlenemedi - elle kontrol edin.")
+
+
+def split_long_title(receipt: Dict[str, str], found_fields: List[str]) -> bool:
+    """
+    A company name longer than the column allows overflows into ADI DEVAMI
+    instead of being cut off.
+
+    "MEHMETÇIK VAKFI TURİZM PETROL İNŞAAT SAGLIK GIDA V" was truncated at
+    exactly 50 characters mid-word while ADI DEVAMI sat empty - that second
+    column exists precisely for the rest of the name.
+    """
+    title = receipt.get('SOYADI ÜNVAN') or ''
+    if len(title) <= 50 or receipt.get('ADI DEVAMI'):
+        return False
+
+    cut = title.rfind(' ', 0, 51)
+    if cut <= 0:
+        cut = 50
+    receipt['SOYADI ÜNVAN'] = title[:cut].strip()
+    receipt['ADI DEVAMI'] = title[cut:].strip()[:50]
+    if receipt['ADI DEVAMI'] and 'ADI DEVAMI' not in found_fields:
+        found_fields.append('ADI DEVAMI')
+    return True
+
+
 def canonicalize_amounts(receipt: Dict[str, str]) -> None:
     """
     Write every amount in ONE format, so a row never mixes styles.
@@ -527,7 +617,15 @@ ALANLAR (her fiş için):
 - evrak_no: Fiş/belge/fatura numarası ("FİŞ NO", "BELGE NO", "FATURA NO" etiketinin değeri).
   Saat (16:28), adres kapı numarası, Z numarası, EKÜ numarası veya kasa numarası DEĞİL.
 - tckn_vkn: SATICININ vergi numarası. 10 haneli VKN veya 11 haneli TCKN. Sadece rakam yaz.
-  Telefon numarası, Mersis numarası, cihaz seri numarası veya müşterinin numarası DEĞİL.
+  BU ALANI BOŞ BIRAKMA - fişte neredeyse her zaman vardır, dikkatle ara.
+  Genelde vergi dairesi adının yanında yazar ve şu kalıplarda görünür:
+    "MALTEPE VD 5760485674"   -> 5760485674
+    "V.D.: KADIKÖY VN: 1234567890" -> 1234567890
+    "VERGİ NO: 1234567890", "VKN 1234567890", "TCKN 12345678901"
+  Vergi dairesi adını değil, yanındaki SAYIYI yaz.
+  Şunlar vergi numarası DEĞİLDİR, bunları yazma: telefon numarası,
+  MERSİS NO, EKÜ NO, Z NO, fiş numarası, yazarkasa/ÖKC cihaz seri numarası
+  (fişin en altında yıldızla yazar), banka kartı numarası, barkod.
 - unvan: Satıcının ticari ünvanı, fişte yazdığı gibi (ilk satır).
 - unvan_devami: Ünvan ikinci satıra taşıyorsa devamı (örnek: "SAN. VE TİC. A.Ş."). Yoksa boş bırak.
 - tutar: KDV HARİÇ matrah tutarı.
@@ -841,7 +939,10 @@ class VisionExtractor:
         if not value:
             return None
         text = re.sub(r'\s+', ' ', str(value)).strip()
-        return text[:50] if text else None
+        # Kept longer than the 50-character column on purpose: a name that
+        # overflows is split across SOYADI ÜNVAN and ADI DEVAMI by
+        # split_long_title() rather than being cut off mid-word here.
+        return text[:100] if text else None
 
     @staticmethod
     def _clean_rate(value) -> Optional[str]:
@@ -886,6 +987,9 @@ class VisionExtractor:
         # Same arithmetic reconciliation the regex engine gets, so a model
         # that read only the total and the rate still yields a full row.
         field_count += reconcile_amounts(receipt, found)
+        if split_long_title(receipt, found):
+            field_count += 1
+        self._last_note = enforce_consistency(receipt)
         canonicalize_amounts(receipt)
         return receipt, found, field_count
 
@@ -957,17 +1061,21 @@ class VisionExtractor:
                 total_fields = 0
                 any_coklu = False
 
+                notes: List[str] = []
                 for answer in answers:
                     receipt, found, field_count = self._to_receipt(answer)
                     if is_valid_receipt(found):
                         rows.append(receipt)
                         total_fields += field_count
                         any_coklu = any_coklu or bool(answer.get('coklu_kdv'))
+                        if getattr(self, '_last_note', None):
+                            notes.append(f"{receipt.get('SOYADI ÜNVAN', '')}: {self._last_note}")
 
                 if rows:
                     # Remember what worked so the rest of the batch starts here
                     # instead of paying for the failed attempts on every file.
                     self._preferred = step
+                    meta['notes'] = notes
                     meta['count'] = len(rows)
                     meta['field_count'] = total_fields
                     meta['coklu_kdv'] = any_coklu
@@ -1206,6 +1314,7 @@ class ReceiptProcessor:
                 'duration': meta.get('duration') if index == 1 else None,
                 'coklu_kdv': meta.get('coklu_kdv', False),
                 'stats': meta.get('stats') if index == 1 else None,
+                'notes': meta.get('notes') if index == 1 else None,
             })
 
     def _process_page_text(self, text: str, label: str) -> None:
@@ -1231,6 +1340,7 @@ class ReceiptProcessor:
             self.extraction_notes.append({
                 'file': label,
                 'engine': 'regex',
+                'notes': [self._last_note] if getattr(self, '_last_note', None) else None,
                 'field_count': field_count,
                 'values': {k: v for k, v in receipt.items() if v},
                 'ocr_preview': text_preview
@@ -1486,6 +1596,9 @@ class ReceiptProcessor:
         self._last_dropped = dropped
         field_count -= len(dropped)
         field_count += reconcile_amounts(receipt, found_fields, direct_kdv_amount)
+        if split_long_title(receipt, found_fields):
+            field_count += 1
+        self._last_note = enforce_consistency(receipt)
         canonicalize_amounts(receipt)
 
         if is_valid_receipt(found_fields):
@@ -3032,10 +3145,13 @@ HTML_TEMPLATE = """
                     const raw = item.engine === 'vision' ? 'Model' : 'OCR';
                     const flag = item.coklu_kdv
                         ? ' <span style="color:#e65100">[çoklu KDV — elle kontrol]</span>' : '';
+                    const fixes = (item.notes || []).map(n =>
+                        '<br><span style="color:#e65100;font-size:11px">⚠️ ' + escapeHtml(n)
+                        + '</span>').join('');
                     const took = item.duration ? ' · ' + item.duration + ' sn' : '';
                     detailsHtml += '<div class="skipped-item" style="border-left-color:#4CAF50">'
                         + '<strong>' + escapeHtml(item.file) + '</strong> ('
-                        + item.field_count + '/9' + took + ')' + flag + ': ' + vals
+                        + item.field_count + '/9' + took + ')' + flag + ': ' + vals + fixes
                         + '<br><span style="color:#999;font-size:11px">' + raw + ': "'
                         + escapeHtml(item.ocr_preview) + '"</span></div>';
                 });

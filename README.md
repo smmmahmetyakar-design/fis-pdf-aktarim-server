@@ -365,3 +365,22 @@ fis-pdf-aktarim-server/
 ## Lisans
 
 Internal use only.
+
+## Satır içi tutarlılık denetimi
+
+Bir satırda TUTAR + KDV TUTARI, TOPLAM TUTAR'a eşit değilse üçü birden doğru
+olamaz. Böyle bir satırda KDV oranıyla **hangi ikilinin uyuştuğuna** bakılır:
+
+- KDV ≈ TUTAR × oran → matrah doğru, TOPLAM düzeltilir
+- KDV ≈ TOPLAM − TOPLAM/(1+oran) → KDV dahil toplam doğru, matrah yeniden hesaplanır
+- İkisi de uymuyorsa hiçbir şey değiştirilmez, satır "elle kontrol edin" diye
+  işaretlenir
+
+Gerçek bir çıkarımda TUTAR 5437 + KDV 833 = 6270 iken TOPLAM 5000 yazıyordu.
+%20 oranla 5000'in matrahı 4166,67 ve KDV'si 833,33; modelin okuduğu 833 bunu
+doğruluyordu, yani yanlış okunan TUTAR'dı. Yapılan düzeltme arayüzde satırın
+altında gösterilir.
+
+Ünvan 50 karakteri aşarsa kesilmez: kelime sınırından bölünüp devamı ADI
+DEVAMI kolonuna taşınır. ("MEHMETÇIK VAKFI TURİZM PETROL İNŞAAT SAGLIK GIDA V"
+diye kesilen ünvanın devamı artık kayıp değil.)

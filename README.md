@@ -50,7 +50,12 @@ modele bağlı değil, görüntü kabul eden herhangi bir Ollama modeli çalış
 | `DEFAULT_ENGINE` | `vision` | `vision` veya `regex` |
 | `VISION_TIMEOUT` | `300` | Fiş başına saniye cinsinden zaman aşımı |
 | `VISION_NUM_CTX` | `32768` | Model bağlam penceresi (küçük değer görüntüyü sessizce keser) |
-| `VISION_NUM_PREDICT` | `2500` | Üretilecek azami token (düşünen modelde JSON kesilmesin) |
+| `VISION_NUM_PREDICT` | `6000` | Üretilecek azami token (düşünen modelde JSON kesilmesin) |
+
+`guncelle.sh` bu değişkenlerden **yalnızca kabukta açıkça verilmiş olanları**
+container'a geçirir; verilmeyenler `main.py`'deki varsayılandan gelir. Betiğe
+varsayılan yazmak koddaki varsayılanı sessizce ezer — `num_ctx` bir süre bu
+yüzden 16384'te kaldı, kodda 32768 yazdığı hâlde.
 | `MAX_IMAGE_EDGE` | `1600` | Görüntü uzun kenarı bu boyuta küçültülür |
 | `PDF_DPI` | `200` | PDF sayfalarının rasterize çözünürlüğü |
 | `VISION_KEEP_ALIVE` | `30m` | Modelin GPU'da kalma süresi |
@@ -247,6 +252,16 @@ büyütmek (ör. 2000) küçük puntoyu okunabilir yapar ama gecikmeyi artırır
 Çıktı her zaman UTF-8 BOM (`utf-8-sig`) ve `;` ayraçlı — Türkçe muhasebe
 yazılımlarıyla uyumlu.
 
+## Bir fotoğrafta birden fazla fiş
+
+Fişler pratikte yan yana dizilip tek karede fotoğraflanıyor. Vision motoru
+görüntüdeki **her fişi ayrı ayrı** çıkarır ve her biri CSV'de kendi satırı
+olur. Satırlar `foto.jpg (fiş 1/3)`, `(fiş 2/3)` … diye etiketlenir; tek fiş
+varsa etiket sade dosya adı olarak kalır.
+
+Referans CSV'de bu satırları eşleştirmek için `DOSYA` kolonuna aynı etiketi
+yazın (`foto.jpg (fiş 1/3)`).
+
 ## Boş yanıta karşı otomatik kurtarma
 
 `qwen3-vl:8b` bir fişi doğru okuyor ama aynı zamanda ~900 token "düşünme"
@@ -319,8 +334,9 @@ numarası olarak `00312864964` seçilmişti.
 - **Çoklu KDV:** 9 alanlı CSV tek KDV oranı taşır. Fişte birden fazla oran
   varsa vision motoru en büyük paylı oranı yazar, KDV tutarlarını toplar ve
   fişi "çoklu KDV — elle kontrol" olarak işaretler.
-- Her görüntü/sayfa tek fiş sayılır. Tek fotoğrafta yan yana iki fiş varsa
-  ayrı ayrı çekilmeli.
+- **regex motoru** her görüntüyü tek fiş sayar. Tek fotoğrafta yan yana birkaç
+  fiş varsa bu motor yalnızca birini (çoğu zaman karışık bir harmanını)
+  okur. **Vision motoru** fotoğraftaki her fişi ayrı satır yapar.
 
 ## Dizin yapısı
 

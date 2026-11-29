@@ -16,16 +16,29 @@ PORT="8093"
 # 0.0.0.0'a bind edilmiş olması gerekir (OLLAMA_HOST=0.0.0.0).
 # Kabuktan geçici olarak değiştirmek için:
 #   VISION_MODEL=qwen3-vl:32b bash guncelle.sh
-OLLAMA_URL="${OLLAMA_URL:-http://192.168.0.10:11434}"
-VISION_MODEL="${VISION_MODEL:-qwen3-vl:8b}"
-DEFAULT_ENGINE="${DEFAULT_ENGINE:-vision}"
-VISION_TIMEOUT="${VISION_TIMEOUT:-300}"
-VISION_NUM_CTX="${VISION_NUM_CTX:-16384}"
-MAX_IMAGE_EDGE="${MAX_IMAGE_EDGE:-1600}"
+# Yalnızca KABUKTA AÇIKÇA verilmiş değişkenler container'a geçirilir.
+# Burada varsayılan yazmak, main.py'deki varsayılanı sessizce ezer: num_ctx
+# bir süre bu yüzden 16384'te kaldı, kodda 32768 yazdığı hâlde. Tek doğru
+# kaynak main.py olsun diye artık burada varsayılan tutulmuyor.
+TUNABLES="OLLAMA_URL VISION_MODEL DEFAULT_ENGINE VISION_TIMEOUT \
+VISION_NUM_CTX VISION_NUM_PREDICT MAX_IMAGE_EDGE PDF_DPI VISION_KEEP_ALIVE"
+
+ENV_FLAGS=()
+OVERRIDES=""
+for var in $TUNABLES; do
+    if [ -n "${!var+x}" ]; then
+        ENV_FLAGS+=( -e "$var=${!var}" )
+        OVERRIDES="$OVERRIDES $var=${!var}"
+    fi
+done
 
 echo "🔄 Fiş PDF Aktarım Aracı Güncelleniyor..."
 echo "---"
-echo "🧠 Model: $VISION_MODEL @ $OLLAMA_URL (varsayılan motor: $DEFAULT_ENGINE)"
+if [ -n "$OVERRIDES" ]; then
+    echo "⚙️  Kabuktan geçirilen ayarlar:$OVERRIDES"
+else
+    echo "⚙️  Ayarlar main.py varsayılanlarından alınacak"
+fi
 
 # Pull latest from GitHub
 echo "📦 GitHub'dan çekiliyor..."
@@ -50,12 +63,7 @@ docker run -d \
     -p $PORT:8093 \
     -v /tmp/fis-uploads:/tmp/fis-uploads \
     -v /tmp/fis-outputs:/tmp/fis-outputs \
-    -e OLLAMA_URL="$OLLAMA_URL" \
-    -e VISION_MODEL="$VISION_MODEL" \
-    -e DEFAULT_ENGINE="$DEFAULT_ENGINE" \
-    -e VISION_TIMEOUT="$VISION_TIMEOUT" \
-    -e VISION_NUM_CTX="$VISION_NUM_CTX" \
-    -e MAX_IMAGE_EDGE="$MAX_IMAGE_EDGE" \
+    "${ENV_FLAGS[@]}" \
     $IMAGE_NAME:latest
 
 echo "---"

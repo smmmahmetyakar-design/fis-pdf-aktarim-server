@@ -85,7 +85,7 @@ VISION_TIMEOUT = int(os.getenv("VISION_TIMEOUT", "300"))
 VISION_NUM_CTX = int(os.getenv("VISION_NUM_CTX", "32768"))
 # The answer is a short JSON object, but a thinking-capable model can spend
 # its budget reasoning first; too small a cap truncates the JSON away.
-VISION_NUM_PREDICT = int(os.getenv("VISION_NUM_PREDICT", "2500"))
+VISION_NUM_PREDICT = int(os.getenv("VISION_NUM_PREDICT", "6000"))
 # Phone photos are often 4000px+. Downscaling cuts latency a lot while
 # keeping thermal-receipt print legible; 1600px long edge is a good balance.
 MAX_IMAGE_EDGE = int(os.getenv("MAX_IMAGE_EDGE", "1600"))
@@ -453,26 +453,46 @@ MODEL_FIELD_MAP = {
 # Passed to Ollama as `format`, which constrains decoding to this schema -
 # so we get parseable JSON instead of a chatty "Here is the data you asked
 # for:" preamble that has to be salvaged with a regex.
+RECEIPT_PROPERTIES = {
+    "evrak_tarihi": {"type": "string"},
+    "evrak_no": {"type": "string"},
+    "tckn_vkn": {"type": "string"},
+    "unvan": {"type": "string"},
+    "unvan_devami": {"type": "string"},
+    "tutar": {"type": "string"},
+    "kdv_orani": {"type": "string"},
+    "kdv_tutari": {"type": "string"},
+    "toplam_tutar": {"type": "string"},
+    "coklu_kdv": {"type": "boolean"},
+}
+
+# A photo usually holds SEVERAL receipts side by side - that is how they are
+# photographed in practice. Asking for one object per image made the model
+# agonise over which receipt was meant (visible in its thinking output) and,
+# even when it answered, lost the other receipts in the frame.
 VISION_SCHEMA = {
     "type": "object",
     "properties": {
-        "evrak_tarihi": {"type": "string"},
-        "evrak_no": {"type": "string"},
-        "tckn_vkn": {"type": "string"},
-        "unvan": {"type": "string"},
-        "unvan_devami": {"type": "string"},
-        "tutar": {"type": "string"},
-        "kdv_orani": {"type": "string"},
-        "kdv_tutari": {"type": "string"},
-        "toplam_tutar": {"type": "string"},
-        "coklu_kdv": {"type": "boolean"},
+        "fisler": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": RECEIPT_PROPERTIES,
+                "required": list(MODEL_FIELD_MAP.keys()),
+            },
+        },
     },
-    "required": list(MODEL_FIELD_MAP.keys()),
+    "required": ["fisler"],
 }
 
-VISION_PROMPT = """Bu bir Türk fişi/faturasıdır. Görüntüdeki bilgileri oku ve aşağıdaki alanları JSON olarak döndür.
+VISION_PROMPT = """Bu görüntüde bir veya birden fazla Türk fişi/faturası var.
+Görüntüdeki HER fişi ayrı ayrı oku ve her biri için aşağıdaki alanları doldur.
 
-ALANLAR:
+Yanıtı şu biçimde ver: {"fisler": [ {...birinci fiş...}, {...ikinci fiş...} ]}
+Görüntüde tek fiş varsa listede tek nesne olsun. Fişleri soldan sağa,
+yukarıdan aşağıya sırayla yaz. Aynı fişi iki kez yazma.
+
+ALANLAR (her fiş için):
 - evrak_tarihi: Belgenin tarihi. GG/AA/YYYY biçiminde yaz (örnek: 15/08/2026).
 - evrak_no: Fiş/belge/fatura numarası ("FİŞ NO", "BELGE NO", "FATURA NO" etiketinin değeri).
   Saat (16:28), adres kapı numarası, Z numarası, EKÜ numarası veya kasa numarası DEĞİL.
@@ -494,7 +514,9 @@ KURALLAR:
    kdv_tutari alanına fişteki TÜM KDV tutarlarının toplamını yaz ve coklu_kdv'yi true yap.
 4. Yazarkasa fişlerinde TOPLAM satırı KDV DAHİLDİR. Matrahı oradan hesaplayıp yazma,
    fişte ayrıca matrah yazıyorsa onu kullan; yazmıyorsa tutar alanını boş bırak.
-5. Sadece JSON döndür, başka açıklama yazma."""
+5. Görüntüdeki her fiş için listeye bir nesne ekle. Bir fişin alanlarını
+   okuyamıyorsan bile o fişi listeye ekle, okuyamadığın alanları boş bırak.
+6. Uzun uzun düşünme, doğrudan JSON'u yaz. Sadece JSON döndür, başka açıklama yazma."""
 
 
 class VisionExtractor:
@@ -830,24 +852,28 @@ class VisionExtractor:
 
     # -- public API -------------------------------------------------------
 
-    def extract(self, image, label: str) -> Tuple[Optional[Dict], Dict]:
+    def extract_all(self, image, label: str) -> Tuple[List[Dict], Dict]:
         """
-        Extract one receipt from one page image.
-        Returns (receipt row or None, meta dict with timing/raw/reason).
+        Extract EVERY receipt visible in one page image.
+
+        Returns (list of receipt rows, meta dict with timing/raw/reason). The
+        list is empty when nothing usable came back; `meta['reason']` then
+        says why.
         """
         meta: Dict = {'engine': 'vision', 'model': self.model, 'duration': None,
-                      'raw_preview': '', 'coklu_kdv': False, 'field_count': 0}
+                      'raw_preview': '', 'coklu_kdv': False, 'field_count': 0,
+                      'count': 0}
 
         if not HAS_REQUESTS:
             meta['reason'] = "Python 'requests' paketi kurulu değil"
-            return None, meta
+            return [], meta
 
         started = time.time()
         try:
             b64 = self.encode_image(image)
         except Exception as e:
             meta['reason'] = f"Görüntü hazırlanamadı: {type(e).__name__}: {str(e)[:80]}"
-            return None, meta
+            return [], meta
 
         meta['image_bytes'] = int(len(b64) * 3 / 4)
 
@@ -869,12 +895,12 @@ class VisionExtractor:
                 # generation settings - stop rather than burn GPU time.
                 meta['duration'] = round(time.time() - started, 1)
                 meta['reason'] = error
-                return None, meta
+                return [], meta
 
             stats = self.response_stats(data)
             meta['stats'] = stats
             meta['attempt'] = step['tag']
-            content = (data.get('message') or {}).get('content', '') or ''
+            content = self._strip_thinking((data.get('message') or {}).get('content', '') or '')
             meta['raw_preview'] = re.sub(r'\s+', ' ', content)[:400]
 
             parsed = None
@@ -886,25 +912,39 @@ class VisionExtractor:
                 last_reason = f"Model boş yanıt verdi. {self._stats_note(stats)}"
 
             if parsed is not None:
-                meta['coklu_kdv'] = bool(parsed.get('coklu_kdv'))
-                receipt, found, field_count = self._to_receipt(parsed)
-                meta['field_count'] = field_count
+                answers = self._receipt_dicts(parsed)
+                rows: List[Dict] = []
+                total_fields = 0
+                any_coklu = False
 
-                if is_valid_receipt(found):
+                for answer in answers:
+                    receipt, found, field_count = self._to_receipt(answer)
+                    if is_valid_receipt(found):
+                        rows.append(receipt)
+                        total_fields += field_count
+                        any_coklu = any_coklu or bool(answer.get('coklu_kdv'))
+
+                if rows:
                     # Remember what worked so the rest of the batch starts here
                     # instead of paying for the failed attempts on every file.
                     self._preferred = step
+                    meta['count'] = len(rows)
+                    meta['field_count'] = total_fields
+                    meta['coklu_kdv'] = any_coklu
                     meta['duration'] = round(time.time() - started, 1)
-                    return receipt, meta
+                    return rows, meta
 
-                if field_count > 0:
+                if answers and any(
+                        any(str(a.get(k, '')).strip() for k in MODEL_FIELD_MAP)
+                        for a in answers):
                     # The model read SOMETHING - a different budget or a
                     # dropped schema won't conjure the missing fields.
+                    last_reason = (f"{len(answers)} fiş okundu ama hiçbiri geçerli satır "
+                                   f"üretmedi. {self._stats_note(stats)}")
                     break
 
-                missing = [f for f in CSV_HEADERS if f not in found]
-                last_reason = (f"{field_count}/9 alan bulundu. "
-                               f"Eksik: {', '.join(missing)}. {self._stats_note(stats)}")
+                last_reason = (f"Model {len(answers)} fiş döndürdü, alanları boş. "
+                               f"{self._stats_note(stats)}")
 
         meta['duration'] = round(time.time() - started, 1)
 
@@ -913,7 +953,45 @@ class VisionExtractor:
             reason += (f" Okunan ama imkânsız olduğu için elenen alanlar: "
                        f"{', '.join(self._last_dropped)}.")
         meta['reason'] = f"{reason} Model yanıtı: \"{meta['raw_preview']}\""
-        return None, meta
+        return [], meta
+
+    @staticmethod
+    def _strip_thinking(content: str) -> str:
+        """
+        Remove an inline <think>...</think> block.
+
+        Ollama normally keeps reasoning in its own `thinking` field, but some
+        builds and templates leave the tag inside the answer instead, where it
+        would defeat JSON parsing. An unterminated opening tag means the model
+        ran out of budget mid-thought and never wrote an answer at all.
+        """
+        if '<think>' not in content:
+            return content
+        content = re.sub(r'<think>.*?</think>', '', content, flags=re.DOTALL)
+        if '<think>' in content:
+            return ''
+        return content.strip()
+
+    @staticmethod
+    def _receipt_dicts(parsed: Dict) -> List[Dict]:
+        """
+        Pull the per-receipt objects out of the model's answer.
+
+        The schema asks for {"fisler": [...]}, but a model that ignores the
+        wrapper and answers with a bare receipt object is still understood, so
+        the stricter schema can't make things worse than before.
+        """
+        listed = parsed.get('fisler')
+        if isinstance(listed, list):
+            return [item for item in listed if isinstance(item, dict)]
+        if any(key in parsed for key in MODEL_FIELD_MAP):
+            return [parsed]
+        # Some models wrap the list under another single key.
+        for value in parsed.values():
+            if isinstance(value, list) and value and isinstance(value[0], dict):
+                if any(key in value[0] for key in MODEL_FIELD_MAP):
+                    return [item for item in value if isinstance(item, dict)]
+        return []
 
     def _attempt_plan(self) -> List[Dict]:
         """
@@ -1052,25 +1130,36 @@ class ReceiptProcessor:
             self.skipped.append((label, "Vision motoru hazır değil"))
             return
 
-        receipt, meta = self.extractor.extract(image, label)
+        receipts, meta = self.extractor.extract_all(image, label)
         if meta.get('duration'):
             self.total_duration += meta['duration']
 
-        if receipt:
-            self.receipts.append(receipt)
-            self.rows_by_label[label] = receipt
-            self.extraction_notes.append({
-                'file': label,
-                'engine': 'vision',
-                'field_count': meta.get('field_count', 0),
-                'values': {k: v for k, v in receipt.items() if v},
-                'ocr_preview': meta.get('raw_preview', ''),
-                'duration': meta.get('duration'),
-                'coklu_kdv': meta.get('coklu_kdv', False),
-                'stats': meta.get('stats'),
-            })
-        else:
+        if not receipts:
             self.skipped.append((label, meta.get('reason', 'Vision modeli alanları çıkaramadı')))
+            return
+
+        # One photo often holds several receipts; each becomes its own CSV row
+        # under its own label, the same way a multi-page PDF already did.
+        total = len(receipts)
+        if total > 1 and label in self.page_labels:
+            self.page_labels.remove(label)
+
+        for index, receipt in enumerate(receipts, start=1):
+            row_label = label if total == 1 else f"{label} (fiş {index}/{total})"
+            if total > 1:
+                self.page_labels.append(row_label)
+            self.receipts.append(receipt)
+            self.rows_by_label[row_label] = receipt
+            self.extraction_notes.append({
+                'file': row_label,
+                'engine': 'vision',
+                'field_count': meta.get('field_count', 0) if total == 1 else None,
+                'values': {k: v for k, v in receipt.items() if v},
+                'ocr_preview': meta.get('raw_preview', '') if index == 1 else '',
+                'duration': meta.get('duration') if index == 1 else None,
+                'coklu_kdv': meta.get('coklu_kdv', False),
+                'stats': meta.get('stats') if index == 1 else None,
+            })
 
     def _process_page_text(self, text: str, label: str) -> None:
         """Parse the OCR text of ONE page/image as ONE receipt and record the result."""
@@ -1417,6 +1506,32 @@ TEXT_FIELDS = ('SOYADI ÜNVAN', 'ADI DEVAMI')
 FILENAME_HEADERS = ('DOSYA', 'DOSYAADI', 'DOSYAISMI', 'FILE', 'FILENAME', 'RESIM')
 
 
+def label_variants(label: str) -> List[str]:
+    """
+    The keys a page label may be found under in the reference CSV.
+
+    Path() must NOT be used for this. Page labels carry suffixes like
+    "(fiş 1/3)" and "(sayfa 2/4)", and Path treats the slash as a directory
+    separator: Path("foto.jpg (fiş 1/3)").stem is "3)", so every receipt in a
+    photo collapses onto the same key and gets scored against the wrong
+    reference row.
+    """
+    variants = [label]
+    # Strip the extension only when the label is a bare filename.
+    if re.fullmatch(r'[^/\\]+\.[A-Za-z0-9]{1,5}', label):
+        variants.append(label.rsplit('.', 1)[0])
+    return variants
+
+
+def lookup_reference(reference_by_name: Dict[str, Dict], label: str) -> Optional[Dict]:
+    """Find the reference row for a page label, trying its safe variants."""
+    for key in label_variants(label):
+        row = reference_by_name.get(key)
+        if row is not None:
+            return row
+    return None
+
+
 def fold_key(text: str) -> str:
     """
     Normalize a header name or a vendor name for comparison: strip accents
@@ -1515,7 +1630,8 @@ def parse_reference_csv(raw: bytes) -> Tuple[Dict[str, Dict], List[Dict], List[s
                 by_filename[name] = parsed_row
                 # Also index without the extension, so "fis001" in the CSV
                 # still matches an uploaded "fis001.jpg".
-                by_filename.setdefault(Path(name).stem, parsed_row)
+                for variant in label_variants(name)[1:]:
+                    by_filename.setdefault(variant, parsed_row)
 
     if not filename_column:
         warnings.append(
@@ -1604,9 +1720,7 @@ def score_engine(rows_by_label: Dict[str, Dict], labels_in_order: List[str],
     scored_rows = 0
 
     for index, label in enumerate(labels_in_order):
-        expected = reference_by_name.get(label)
-        if expected is None:
-            expected = reference_by_name.get(Path(label).stem)
+        expected = lookup_reference(reference_by_name, label)
         if expected is None and not reference_by_name and index < len(reference_in_order):
             expected = reference_in_order[index]
         if expected is None:
@@ -1871,7 +1985,7 @@ def _write_comparison_csv(processors: Dict[str, ReceiptProcessor],
         writer.writerow(headers)
 
         for index, label in enumerate(labels_in_order):
-            expected = reference_by_name.get(label) or reference_by_name.get(Path(label).stem)
+            expected = lookup_reference(reference_by_name, label)
             if expected is None and not reference_by_name and index < len(reference_in_order):
                 expected = reference_in_order[index]
 
@@ -1976,17 +2090,32 @@ async def vision_test(files: List[UploadFile] = File(...)):
             result['raw_content'] = raw_content[:4000]
             result['raw_thinking'] = thinking[:2000]
 
-            parsed, parse_error = extractor._parse_json(raw_content)
+            parsed, parse_error = extractor._parse_json(
+                extractor._strip_thinking(raw_content))
             if parse_error:
                 result['parse_error'] = parse_error
                 return result
 
             result['model_json'] = parsed
-            receipt, found, field_count = extractor._to_receipt(parsed)
+            answers = extractor._receipt_dicts(parsed)
+            result['receipt_count'] = len(answers)
+            rows = []
+            for answer in answers:
+                receipt, found, field_count = extractor._to_receipt(answer)
+                rows.append({'cleaned_row': receipt, 'found_fields': found,
+                             'field_count': field_count,
+                             'valid': is_valid_receipt(found),
+                             'dropped_as_impossible': list(
+                                 getattr(extractor, '_last_dropped', []) or [])})
+            result['receipts'] = rows
+            # Kept for the single-receipt case so the UI stays simple.
+            first = rows[0] if rows else {}
+            receipt = first.get('cleaned_row', {f: '' for f in CSV_HEADERS})
+            found = first.get('found_fields', [])
             result['cleaned_row'] = receipt
             result['found_fields'] = found
-            result['field_count'] = field_count
-            result['valid'] = is_valid_receipt(found)
+            result['field_count'] = first.get('field_count', 0)
+            result['valid'] = any(r['valid'] for r in rows)
             # Amounts the model answered that were impossible (zero/negative)
             # and therefore not used. Reported separately because the
             # reconciliation may afterwards put a CALCULATED value in the same
@@ -1997,10 +2126,11 @@ async def vision_test(files: List[UploadFile] = File(...)):
             # Which keys the model answered but the cleaners threw away, and
             # why that happened - the step that is otherwise invisible.
             rejected = {}
-            for model_key, column in MODEL_FIELD_MAP.items():
-                answered = parsed.get(model_key)
-                if answered not in (None, '') and column not in found:
-                    rejected[model_key] = answered
+            if answers:
+                for model_key, column in MODEL_FIELD_MAP.items():
+                    answered = answers[0].get(model_key)
+                    if answered not in (None, '') and column not in found:
+                        rejected[model_key] = answered
             result['rejected_by_cleaners'] = rejected
             return result
 

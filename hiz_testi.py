@@ -5,6 +5,9 @@ kapatılıp kapatılamadığını ölçer.
 
 Kullanım (sunucuda):
     docker exec fis-pdf-aktarim python3 /app/hiz_testi.py
+    docker exec fis-pdf-aktarim python3 /app/hiz_testi.py qwen2.5vl:7b
+
+İkinci biçim, aracı yeniden kurmadan başka bir modeli denemek içindir.
 
 Üç istek biçimini aynı görüntüyle dener ve süreleriyle karşılaştırır:
     1. düz          - model serbest; thinking-capable bir model burada
@@ -56,9 +59,12 @@ def post(path, payload, timeout=600):
         return json.loads(response.read())
 
 
+MODEL = sys.argv[1] if len(sys.argv) > 1 else main.VISION_MODEL
+
+
 def run(name, b64, prompt, think=None):
     payload = {
-        "model": main.VISION_MODEL,
+        "model": MODEL,
         "stream": False,
         "format": main.VISION_SCHEMA,
         "keep_alive": "30m",
@@ -110,7 +116,17 @@ def main_():
     except Exception as e:
         version = f"alınamadı ({type(e).__name__})"
     print(f"Ollama sürümü : {version}")
-    print(f"Model         : {main.VISION_MODEL} @ {main.OLLAMA_URL}")
+    print(f"Model         : {MODEL} @ {main.OLLAMA_URL}")
+    try:
+        details = post("/api/show", {"model": MODEL}, timeout=30)
+        caps = details.get("capabilities") or []
+        print(f"Yetenekler    : {', '.join(caps) if caps else 'bildirilmedi'}"
+              + ("   <-- DÜŞÜNEN MODEL, her fişte binlerce token harcar"
+                 if "thinking" in caps else "   <-- düşünme yok, hızlı"))
+        if "vision" not in caps and caps:
+            print("UYARI         : bu model görüntü okuyamıyor!")
+    except Exception as e:
+        print(f"Yetenekler    : alınamadı ({type(e).__name__})")
     print(f"num_ctx       : {main.VISION_NUM_CTX}")
     print(f"num_predict   : {main.VISION_NUM_PREDICT}")
     print(f"/no_think     : {'istemde var' if '/no_think' in main.NO_THINK_PROMPT else 'YOK - eski sürüm!'}")
@@ -121,7 +137,7 @@ def main_():
     # İlk çağrı modeli GPU'ya yükler; ölçüme karışmasın diye ısıtma yapılır.
     print("model ısıtılıyor...")
     try:
-        post("/api/chat", {"model": main.VISION_MODEL, "stream": False,
+        post("/api/chat", {"model": MODEL, "stream": False,
                            "keep_alive": "30m",
                            "messages": [{"role": "user", "content": "merhaba"}],
                            "options": {"num_predict": 1}}, timeout=600)
@@ -143,13 +159,17 @@ def main_():
     best = usable[best_name]
     print(f"En hızlı biçim: {best_name} ({best:.1f} sn)")
     if best <= 10:
-        print("SONUÇ: Fiş başına süre kabul edilebilir. Araç bu biçimi zaten ilk deniyor.")
+        print("SONUÇ: Fiş başına süre kabul edilebilir.")
+        if MODEL != main.VISION_MODEL:
+            print(f"       Kalıcı yapmak için: VISION_MODEL={MODEL} bash guncelle.sh")
     elif best <= 25:
-        print("SONUÇ: Sınırda. Görüntüyü küçültmek (MAX_IMAGE_EDGE=1200) belirgin hızlandırır.")
+        print("SONUÇ: Sınırda. Görüntüyü küçültmek (MAX_IMAGE_EDGE=1200) hızlandırır.")
     else:
         print("SONUÇ: Bu model bu donanımda fiş başına çok yavaş.")
-        print("       Seçenekler: daha küçük model (ollama pull qwen3-vl:4b, sonra")
-        print("       VISION_MODEL=qwen3-vl:4b bash guncelle.sh) veya Ollama'yı güncellemek.")
+        print("       Süreyi yiyen şey düşünme ise, çözüm düşünmeyi kapatmak değil")
+        print("       (bu modelde kapanmıyor) HİÇ DÜŞÜNMEYEN bir model seçmek:")
+        print("         ollama pull qwen2.5vl:7b")
+        print("         docker exec fis-pdf-aktarim python3 /app/hiz_testi.py qwen2.5vl:7b")
     print("=" * 78)
 
 

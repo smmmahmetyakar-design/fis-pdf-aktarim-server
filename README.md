@@ -79,6 +79,10 @@ fiş sayısı, süre, alan bazında doğruluk tablosu ve yalnızca hatalı alanl
 listeleyen bir tablo. Ayrıca her motorun CSV'si ve yan yana karşılaştırma
 CSV'si indirilebilir.
 
+Karşılaştırma CSV'sinde bir fiş atlanmışsa, o fiş için `__ATLAMA SEBEBİ__`
+satırı sebebi (ve modelin ham yanıtını) taşır — böylece boş bir kolonun neden
+boş olduğu dosyadan anlaşılır, arayüze dönmek gerekmez.
+
 ### Referans CSV biçimi
 
 Aynı 9 kolon başlığı, artı opsiyonel bir `DOSYA` kolonu:
@@ -194,10 +198,18 @@ curl -F "files=@fis1.jpg" -F "referans=@dogru.csv" \
     "url": "http://192.168.0.10:11434",
     "model": "qwen3-vl:8b",
     "message": "hazır",
+    "capabilities": ["completion", "vision"],
     "installed_models": ["qwen3-vl:8b", "qwen2.5:14b"]
   }
 }
 ```
+
+`capabilities` listesinde `vision` yoksa araç vision motorunu hiç çalıştırmaz.
+Modelin kurulu olması yetmez: metin modeli (ör. `qwen2.5:14b`) kurulu olduğu
+için eski sürümde sağlık kontrolünden geçiyor, görüntüyü sessizce yok sayıp
+tüm alanları boş döndürüyordu — bir dakika GPU zamanı harcayıp sıfır sonuç.
+Artık Ollama'ya modelin ne yapabildiği `/api/show` ile sorulur ve metin modeli
+daha çıkarım başlamadan açık bir mesajla reddedilir.
 
 ## Sorun giderme
 
@@ -210,6 +222,9 @@ curl -F "files=@fis1.jpg" -F "referans=@dogru.csv" \
   `OLLAMA_HOST=0.0.0.0` gerekir.
 - **"Model ... sunucuda yok"** — `ollama pull qwen3-vl:8b`. `installed_models`
   alanı sunucudaki modelleri listeler.
+- **"... görüntü okuyamıyor"** — `VISION_MODEL` bir metin modeline ayarlı.
+  `qwen2.5:14b`, `qwen3:14b` gibi modeller fiş fotoğrafını göremez; görüntü
+  modeli gerekir (`qwen3-vl:8b`, `qwen2.5vl:7b`, `minicpm-v` …).
 - **Zaman aşımı** — ilk çağrı modeli GPU'ya yüklediği için uzun sürer;
   `VISION_KEEP_ALIVE` sayesinde sonraki fişler hızlıdır. Gerekirse
   `VISION_TIMEOUT` artırılır.
@@ -229,6 +244,29 @@ okunabilir yapar ama gecikmeyi artırır.
 
 Çıktı her zaman UTF-8 BOM (`utf-8-sig`) ve `;` ayraçlı — Türkçe muhasebe
 yazılımlarıyla uyumlu.
+
+## Veri doğrulama kuralları
+
+Her iki motorun çıktısı CSV'ye yazılmadan önce şu kontrollerden geçer:
+
+- **Vergi numarası:** Fişteki tüm 10/11 haneli sayı dizileri toplanır ve resmî
+  TCKN/VKN kontrol hanesi algoritmasından geçen tercih edilir. Fişte telefon,
+  Z no, EKÜ no gibi başka uzun sayılar da bulunduğu için ilk eşleşmeyi almak
+  yanlış numara seçiyordu. Hiçbiri checksum'dan geçmezse yine bir değer
+  döndürülür (eski davranış), ama 0 ile başlayan 11 haneli bir sayı — ki hiçbir
+  TCKN öyle başlayamaz — atlanır.
+- **Tutarlar:** Sıfır veya negatif TUTAR/TOPLAM TUTAR gerçek bir fiş değeri
+  değildir; böyle bir değer hesaplamaya girdi olarak kullanılmaz ve CSV'ye
+  yazılmaz. KDV tutarı 0,00 olabilir (KDV'den muaf fiş), o kabul edilir.
+- **Tutarlılık:** KDV tutarı, KDV dahil toplamdan büyükse ikisinden biri yanlış
+  okunmuştur; bu ikiliden matrah hesaplanmaz.
+- Hesaplama sonucu yine de imkânsız çıkarsa (negatif matrah gibi) hücre boş
+  bırakılır. Boş hücreyi muhasebeci elle doldurur; yanlış bir matrah ise
+  sessizce deftere girer.
+
+Bu kontroller gerçek bir çalıştırmadaki iki hatadan sonra eklendi: TOPLAM'ı
+`000,00` okunan bir fişten `-1083,33` matrah üretilmiş, bir diğerinde vergi
+numarası olarak `00312864964` seçilmişti.
 
 ## Bilinen sınırlar
 

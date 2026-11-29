@@ -214,6 +214,103 @@ def normalize_model_amount(value) -> Optional[str]:
     return normalize_amount(text)
 
 
+def tckn_valid(value: str) -> bool:
+    """
+    Validate an 11-digit TCKN with its official checksum.
+    (Verified against the standard test value 10000000146.)
+    """
+    if not re.fullmatch(r'\d{11}', value or '') or value[0] == '0':
+        return False
+    d = [int(c) for c in value]
+    odd = d[0] + d[2] + d[4] + d[6] + d[8]
+    even = d[1] + d[3] + d[5] + d[7]
+    if (odd * 7 - even) % 10 != d[9]:
+        return False
+    return sum(d[:10]) % 10 == d[10]
+
+
+def vkn_valid(value: str) -> bool:
+    """Validate a 10-digit VKN with its official checksum."""
+    if not re.fullmatch(r'\d{10}', value or ''):
+        return False
+    d = [int(c) for c in value]
+    total = 0
+    for i in range(9):
+        tmp = (d[i] + 9 - i) % 10
+        if tmp == 0:
+            continue
+        p = (tmp * pow(2, 9 - i)) % 9
+        total += 9 if p == 0 else p
+    return (10 - total % 10) % 10 == d[9]
+
+
+def tax_id_valid(value: str) -> bool:
+    """True if the number passes the TCKN (11-digit) or VKN (10-digit) checksum."""
+    digits = re.sub(r'\D', '', value or '')
+    if len(digits) == 11:
+        return tckn_valid(digits)
+    if len(digits) == 10:
+        return vkn_valid(digits)
+    return False
+
+
+def pick_tax_id(candidates: List[str]) -> Optional[str]:
+    """
+    Choose the most believable tax number from the 10/11-digit runs found on
+    a receipt.
+
+    A receipt carries several long digit runs - phone number, Z number, EKÜ
+    number, the customer's own card number - and taking the FIRST one (the
+    old behaviour) picked up things like "00312864964", an 11-digit number
+    starting with 0, which no TCKN can be. The checksum is used as a
+    PREFERENCE, not a hard filter: if nothing passes it we still return the
+    first candidate, so this can only improve on the old pick, never reject
+    a number the old code would have accepted.
+    """
+    cleaned = [re.sub(r'\D', '', c) for c in candidates]
+    cleaned = [c for c in cleaned if len(c) in (10, 11)]
+    if not cleaned:
+        return None
+    for candidate in cleaned:
+        if tax_id_valid(candidate):
+            return candidate
+    # Nothing checksums. Still drop an 11-digit number starting with 0,
+    # which is structurally impossible for a TCKN.
+    for candidate in cleaned:
+        if not (len(candidate) == 11 and candidate[0] == '0'):
+            return candidate
+    return cleaned[0]
+
+
+def sanitize_amounts(receipt: Dict[str, str], found_fields: List[str]) -> List[str]:
+    """
+    Drop amounts that cannot be real, BEFORE anything is derived from them.
+
+    This is the guard that was missing: on a real receipt whose TOPLAM was
+    OCR'd as "000,00", the reconciliation subtracted a KDV of 1083,33 from a
+    zero total and wrote a matrah of -1083,33 into the ledger CSV. A total of
+    zero or a negative amount is never a real receipt value, so such a value
+    is cleared instead of being used as arithmetic input. KDV may legitimately
+    be 0,00 (KDV-exempt), so only KDV is allowed to be zero.
+    """
+    dropped = []
+    for field in ('TUTAR', 'TOPLAM TUTAR', 'KDV TUTARI'):
+        raw = receipt.get(field)
+        if not raw:
+            continue
+        try:
+            value = parse_turkish_amount(raw)
+        except (ValueError, AttributeError):
+            value = None
+        allow_zero = (field == 'KDV TUTARI')
+        if value is None or value < 0 or (value == 0 and not allow_zero):
+            receipt[field] = ''
+            if field in found_fields:
+                found_fields.remove(field)
+            dropped.append(field)
+    return dropped
+
+
 def reconcile_amounts(receipt: Dict[str, str], found_fields: List[str],
                       direct_kdv_amount: Optional[str] = None) -> int:
     """
@@ -235,6 +332,22 @@ def reconcile_amounts(receipt: Dict[str, str], found_fields: List[str],
             kdv_val = parse_turkish_amount(receipt['KDV TUTARI'])
         elif direct_kdv_amount:
             kdv_val = parse_turkish_amount(direct_kdv_amount)
+
+        # Refuse to calculate from values that cannot be real. Without this,
+        # a TOPLAM that OCR'd as "000,00" becomes a zero total and the KDV is
+        # subtracted from it into a negative matrah.
+        if tutar_val is not None and tutar_val <= 0:
+            tutar_val = None
+        if toplam_val is not None and toplam_val <= 0:
+            toplam_val = None
+        if kdv_val is not None and kdv_val < 0:
+            kdv_val = None
+        if rate_val is not None and not (0 <= rate_val <= 100):
+            rate_val = None
+        # Inconsistent pair: the tax cannot exceed the VAT-inclusive total,
+        # so one of the two was misread - don't derive the base from them.
+        if kdv_val is not None and toplam_val is not None and kdv_val > toplam_val:
+            kdv_val = None
 
         if kdv_val is None and tutar_val is not None and rate_val is not None:
             # Have base amount + rate -> derive KDV amount and total
@@ -266,6 +379,17 @@ def reconcile_amounts(receipt: Dict[str, str], found_fields: List[str],
 
         def fmt(v):
             return f"{v:.2f}".replace('.', ',') if v is not None else ''
+
+        # A derived value can still come out implausible (a subtraction that
+        # went negative). Never write one into the ledger CSV - leaving the
+        # cell empty for the accountant to fill is correct; a negative matrah
+        # is not.
+        if tutar_val is not None and tutar_val <= 0:
+            tutar_val = None
+        if toplam_val is not None and toplam_val <= 0:
+            toplam_val = None
+        if kdv_val is not None and kdv_val < 0:
+            kdv_val = None
 
         if tutar_val is not None and 'TUTAR' not in found_fields:
             receipt['TUTAR'] = fmt(tutar_val)
@@ -385,10 +509,27 @@ class VisionExtractor:
 
     # -- availability ----------------------------------------------------
 
+    def model_details(self) -> Dict:
+        """
+        /api/show for the configured model. Returns {} on older Ollama builds
+        that don't serve it, so callers must treat an empty dict as "unknown",
+        not as "unsupported".
+        """
+        if not HAS_REQUESTS:
+            return {}
+        try:
+            resp = requests.post(f"{self.url}/api/show",
+                                 json={'model': self.model}, timeout=15)
+            if resp.status_code != 200:
+                return {}
+            return resp.json() or {}
+        except Exception:
+            return {}
+
     def check(self) -> Dict:
         """Probe Ollama and report whether the configured model is usable."""
         info = {'ok': False, 'url': self.url, 'model': self.model,
-                'message': '', 'models': []}
+                'message': '', 'models': [], 'capabilities': []}
 
         if not HAS_REQUESTS:
             info['message'] = "Python 'requests' paketi kurulu değil"
@@ -408,22 +549,47 @@ class VisionExtractor:
 
         info['models'] = names
 
-        if self.model in names:
-            info['ok'] = True
-            info['message'] = 'hazır'
+        installed = self.model in names
+        near: List[str] = []
+        if not installed:
+            # Tolerate "qwen3-vl" vs "qwen3-vl:latest" style tag differences.
+            base = self.model.split(':')[0]
+            near = [n for n in names if n.split(':')[0] == base]
+
+        if not installed and not near:
+            info['message'] = (f"Model '{self.model}' sunucuda yok. "
+                               f"Çekmek için: ollama pull {self.model}")
             return info
 
-        # Tolerate "qwen3-vl" vs "qwen3-vl:latest" style tag differences.
-        base = self.model.split(':')[0]
-        near = [n for n in names if n.split(':')[0] == base]
+        # Being installed is NOT enough: a TEXT model passes that test and
+        # then silently ignores the image, answering with empty fields after
+        # burning a minute of GPU time. Ask Ollama what the model can do.
+        details = self.model_details()
+        capabilities = details.get('capabilities')
+        if isinstance(capabilities, list):
+            info['capabilities'] = capabilities
+            if 'vision' not in capabilities:
+                info['message'] = (
+                    f"'{self.model}' görüntü okuyamıyor "
+                    f"(yetenekleri: {', '.join(capabilities) or '-'}). "
+                    f"Bu bir metin modeli, fiş fotoğrafını göremez - alanlar boş döner. "
+                    f"Görüntü modeli gerekiyor: ollama pull qwen3-vl:8b")
+                return info
+
+        # Only send think=false to a model that actually has the setting.
+        thinking = details.get('thinking')
+        if isinstance(thinking, dict):
+            values = thinking.get('values') or []
+            self._send_think = bool(values) and values != [False]
+        elif isinstance(capabilities, list):
+            self._send_think = 'thinking' in capabilities
+
+        info['ok'] = True
         if near:
-            info['ok'] = True
             info['message'] = (f"'{self.model}' tam eşleşmedi, sunucuda {near} var; "
                                f"çağrı yine de denenecek")
-            return info
-
-        info['message'] = (f"Model '{self.model}' sunucuda yok. "
-                           f"Çekmek için: ollama pull {self.model}")
+        else:
+            info['message'] = 'hazır'
         return info
 
     # -- image preparation ------------------------------------------------
@@ -556,7 +722,13 @@ class VisionExtractor:
         if not value:
             return None
         digits = re.sub(r'\D', '', str(value))
-        return digits if len(digits) in (10, 11) else None
+        if len(digits) not in (10, 11):
+            return None
+        # An 11-digit TCKN can never start with 0, so such a number is a
+        # misread rather than a tax id.
+        if len(digits) == 11 and digits[0] == '0':
+            return None
+        return digits
 
     @staticmethod
     def _clean_evrak_no(value) -> Optional[str]:
@@ -614,7 +786,10 @@ class VisionExtractor:
                 receipt[column] = cleaned
                 found.append(column)
 
-        field_count = len(found)
+        # Clear impossible amounts before anything is calculated from them.
+        dropped = sanitize_amounts(receipt, found)
+        self._last_dropped = dropped
+        field_count = len(found) - len(dropped)
         # Same arithmetic reconciliation the regex engine gets, so a model
         # that read only the total and the rate still yields a full row.
         field_count += reconcile_amounts(receipt, found)
@@ -663,8 +838,11 @@ class VisionExtractor:
             return receipt, meta
 
         missing = [f for f in CSV_HEADERS if f not in found]
-        meta['reason'] = (f"{field_count}/9 alan bulundu. Eksik: {', '.join(missing)}. "
-                          f"Model yanıtı: \"{meta['raw_preview']}\"")
+        meta['reason'] = f"{field_count}/9 alan bulundu. Eksik: {', '.join(missing)}."
+        if getattr(self, '_last_dropped', None):
+            meta['reason'] += (f" Okunan ama imkânsız olduğu için elenen alanlar: "
+                               f"{', '.join(self._last_dropped)}.")
+        meta['reason'] += f" Model yanıtı: \"{meta['raw_preview']}\""
         return None, meta
 
 
@@ -808,7 +986,11 @@ class ReceiptProcessor:
             })
         else:
             missing = [f for f in CSV_HEADERS if f not in found_fields]
-            reason = f"{field_count}/9 alan bulundu. Eksik: {', '.join(missing)}. OCR metni: \"{text_preview}\""
+            reason = f"{field_count}/9 alan bulundu. Eksik: {', '.join(missing)}."
+            if getattr(self, '_last_dropped', None):
+                reason += (f" Okunan ama imkânsız olduğu için elenen alanlar: "
+                           f"{', '.join(self._last_dropped)} (sıfır veya negatif tutar).")
+            reason += f" OCR metni: \"{text_preview}\""
             self.skipped.append((label, reason))
 
     def _parse_text(self, text: str, source: str) -> Dict | None:
@@ -841,10 +1023,16 @@ class ReceiptProcessor:
                 field_count += 1
                 found_fields.append('EVRAK TARİHİ')
 
-        # Pattern 2: Tax ID (TCKN/VKN) - 10 or 11 digit number
-        vkn_match = re.search(r'\b(\d{10,11})\b', text)
-        if vkn_match:
-            receipt['TCKN/VKN'] = vkn_match.group(1)
+        # Pattern 2: Tax ID (TCKN/VKN) - 10 or 11 digit number.
+        # A receipt holds several long digit runs (phone, Z no, EKÜ no), so
+        # ALL candidates are collected and pick_tax_id() prefers whichever
+        # passes the official TCKN/VKN checksum. Taking the first match
+        # outright is what produced "00312864964" - an 11-digit number
+        # starting with 0, which no TCKN can be.
+        vkn_candidates = re.findall(r'\b(\d{10,11})\b', text)
+        chosen_tax_id = pick_tax_id(vkn_candidates)
+        if chosen_tax_id:
+            receipt['TCKN/VKN'] = chosen_tax_id
             field_count += 1
             found_fields.append('TCKN/VKN')
 
@@ -1043,6 +1231,9 @@ class ReceiptProcessor:
         # --- Reconcile whichever combination of TUTAR / TOPLAM / KDV ORANI /
         # KDV TUTARI we actually found, filling in the rest by calculation.
         # Shared with the vision engine - see reconcile_amounts().
+        dropped = sanitize_amounts(receipt, found_fields)
+        self._last_dropped = dropped
+        field_count -= len(dropped)
         field_count += reconcile_amounts(receipt, found_fields, direct_kdv_amount)
 
         if is_valid_receipt(found_fields):
@@ -1083,6 +1274,10 @@ class ReceiptProcessor:
             )
             writer.writeheader()
             writer.writerows(self.receipts)
+
+    def reason_by_label(self) -> Dict[str, str]:
+        """Skip reason for each page label that produced no row."""
+        return {label: reason for label, reason in self.skipped}
 
     def get_summary(self) -> Dict:
         """Get processing summary."""
@@ -1553,6 +1748,9 @@ def _write_comparison_csv(processors: Dict[str, ReceiptProcessor],
         headers.append('REFERANS')
         headers += [f"{e.upper()} SONUÇ" for e in engine_names]
 
+    reasons = {engine: processor.reason_by_label()
+               for engine, processor in processors.items()}
+
     with open(OUTPUT_DIR / filename, 'w', newline='', encoding='utf-8-sig') as f:
         writer = csv.writer(f, delimiter=';', quoting=csv.QUOTE_MINIMAL)
         writer.writerow(headers)
@@ -1561,6 +1759,17 @@ def _write_comparison_csv(processors: Dict[str, ReceiptProcessor],
             expected = reference_by_name.get(label) or reference_by_name.get(Path(label).stem)
             if expected is None and not reference_by_name and index < len(reference_in_order):
                 expected = reference_in_order[index]
+
+            # Why an engine produced nothing belongs in the downloadable file,
+            # not only in the web UI - otherwise an all-empty column looks
+            # like a silent failure with no explanation anywhere.
+            if any(label in reasons[e] for e in engine_names):
+                reason_row = [label, '__ATLAMA SEBEBİ__']
+                reason_row += [reasons[e].get(label, '') for e in engine_names]
+                if reference_in_order:
+                    reason_row.append('')
+                    reason_row += [''] * len(engine_names)
+                writer.writerow(reason_row)
 
             for field in CSV_HEADERS:
                 row = [label, field]
@@ -1617,6 +1826,7 @@ async def health():
             'url': vision['url'],
             'model': vision['model'],
             'message': vision['message'],
+            'capabilities': vision.get('capabilities', []),
             'installed_models': vision['models'],
         },
     }

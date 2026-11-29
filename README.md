@@ -1,177 +1,257 @@
 # Fiş PDF Aktarım Aracı
 
-Turkish business receipt (fiş/fatura) image to accounting CSV converter.
+Fiş/fatura fotoğraflarını 9 alanlı muhasebe CSV'sine çeviren web aracı.
 
-**URL:** `http://100.74.86.128:8093`  
-**Port:** `8093`  
+**URL:** `http://umhserver:8093` (LAN: `http://192.168.0.10:8093`)
+**Port:** `8093`
 **Container:** `fis-pdf-aktarim`
+**Sunucu yolu:** `/srv/apps/fis-pdf-aktarim-server`
 
-## Features
+## İki çıkarım motoru
 
-- 📤 Upload receipt images (JPEG, PNG) or PDFs
-- 🔍 Extract data using OCR (Turkish + English)
-- 📊 Generate semicolon-delimited CSV with UTF-8 BOM
-- 💾 Download ready-to-import accounting CSV
-- 📋 Report extracted vs. skipped receipts
+| Motor | Nasıl çalışır | Güçlü yanı |
+|---|---|---|
+| **vision** (varsayılan) | Fiş görüntüsü doğrudan yerel Ollama vision modeline gider, model 9 alanı JSON olarak döndürür | Fişin düzenini görür; kırışık/eğri termal fişlerde ve OCR'ın satırları karıştırdığı yerlerde çalışır |
+| **regex** | Tesseract OCR metni okur, elle yazılmış regex kuralları alanları ayıklar | Hızlı, GPU gerektirmez, internet/model gerektirmez |
 
-## Output Format
+İki motor da aynı tutar normalizasyonunu, aynı KDV mutabakatını ve aynı
+geçerlilik kuralını kullanır — bu yüzden çıktıları doğrudan karşılaştırılabilir.
 
-9-field CSV (semicolon-delimited, UTF-8 BOM):
+Motor web arayüzünden seçilir, `/api/process` çağrısında `engine` alanıyla
+verilir veya `DEFAULT_ENGINE` ortam değişkeniyle ayarlanır. Vision motoru
+istenip Ollama'ya ulaşılamazsa istek hata vermez: regex motoruna düşer ve
+arayüzde bunu belirten bir uyarı gösterir.
+
+## Ön koşul: Ollama
+
+```bash
+# Modeli çek (16 GB VRAM'e rahat sığar, ~6.2 GB indirme)
+ollama pull qwen3-vl:8b
+
+# Ollama'nın container'dan erişilebilmesi için 0.0.0.0'a bind olması gerekir
+sudo systemctl edit ollama
+#   [Service]
+#   Environment="OLLAMA_HOST=0.0.0.0"
+sudo systemctl restart ollama
+
+# Doğrula
+curl -s http://192.168.0.10:11434/api/tags | python3 -m json.tool
+```
+
+Başka bir model denemek için `VISION_MODEL` değiştirilir; kod belirli bir
+modele bağlı değil, görüntü kabul eden herhangi bir Ollama modeli çalışır.
+
+## Ortam değişkenleri
+
+| Değişken | Varsayılan | Açıklama |
+|---|---|---|
+| `OLLAMA_URL` | `http://192.168.0.10:11434` | Ollama adresi |
+| `VISION_MODEL` | `qwen3-vl:8b` | Kullanılacak görüntü modeli |
+| `DEFAULT_ENGINE` | `vision` | `vision` veya `regex` |
+| `VISION_TIMEOUT` | `300` | Fiş başına saniye cinsinden zaman aşımı |
+| `VISION_NUM_CTX` | `16384` | Model bağlam penceresi (küçük değer görüntüyü keser) |
+| `MAX_IMAGE_EDGE` | `1600` | Görüntü uzun kenarı bu boyuta küçültülür |
+| `PDF_DPI` | `200` | PDF sayfalarının rasterize çözünürlüğü |
+| `VISION_KEEP_ALIVE` | `30m` | Modelin GPU'da kalma süresi |
+
+## Çıktı biçimi
+
+9 alanlı CSV (noktalı virgül ayraçlı, UTF-8 BOM):
 
 ```
 EVRAK TARİHİ;EVRAK NO;TCKN/VKN;SOYADI ÜNVAN;ADI DEVAMI;TUTAR;KDV ORANI;KDV TUTARI;TOPLAM TUTAR
-15/08/2026;0055;11111111111;AKYOL OTOMOTİV;SAN. VE TİC. A.Ş.;2350.00;%18;412.50;2762.50
+15/08/2026;0055;1111111111;AKYOL OTOMOTİV;SAN. VE TİC. A.Ş.;2350,00;%18;423,00;2773,00
 ```
 
-## Deployment
+Tutarlar Türk biçiminde (ondalık virgül), tarih GG/AA/YYYY.
 
-### 1. Clone Repository
+## Doğruluk karşılaştırması
+
+Aynı fişleri iki motordan geçirip, doğru değerleri bildiğiniz bir referans
+CSV'ye karşı alan alan puanlar.
+
+1. Web arayüzünde fişleri seç.
+2. "Referans CSV" alanına doğru değerleri içeren CSV'yi yükle (opsiyonel).
+3. **İki Motoru Karşılaştır** düğmesine bas.
+
+Sonuçta şunlar gösterilir: her motorun alan doğruluk yüzdesi, tamamen doğru
+fiş sayısı, süre, alan bazında doğruluk tablosu ve yalnızca hatalı alanları
+listeleyen bir tablo. Ayrıca her motorun CSV'si ve yan yana karşılaştırma
+CSV'si indirilebilir.
+
+### Referans CSV biçimi
+
+Aynı 9 kolon başlığı, artı opsiyonel bir `DOSYA` kolonu:
+
+```
+DOSYA;EVRAK TARİHİ;EVRAK NO;TCKN/VKN;SOYADI ÜNVAN;ADI DEVAMI;TUTAR;KDV ORANI;KDV TUTARI;TOPLAM TUTAR
+fis001.jpg;15/08/2026;0055;1111111111;AKYOL OTOMOTİV;SAN. VE TİC. A.Ş.;2350,00;%18;423,00;2773,00
+```
+
+- `DOSYA` kolonu varsa satırlar dosya adıyla eşleştirilir (uzantısız da olur).
+  **Önerilen yöntem budur.**
+- `DOSYA` kolonu yoksa satırlar yükleme sırasına göre eşleştirilir; bu durumda
+  her dosyada tek fiş olmalıdır ve çok sayfalı PDF'ler hizayı bozar.
+- Ayraç `;` veya `,` olabilir; kodlama UTF-8, UTF-8 BOM veya cp1254 okunur.
+- Başlıklarda Türkçe karakter şart değil: `EVRAK TARIHI` da `EVRAK TARİHİ` ile eşleşir.
+- Bir hücre boş bırakılırsa o alan puanlamaya katılmaz.
+
+### Karşılaştırma sonuçları
+
+| Sonuç | Anlamı |
+|---|---|
+| `dogru` | Referansla eşleşiyor (tutarlarda 0,01 tolerans; tarih/VKN/evrak no biçim farkları yok sayılır) |
+| `yakin` | Ünvan alanlarında %85+ benzerlik — gözle kontrol gerekir |
+| `yanlis` | Değer bulundu ama referanstan farklı |
+| `bos` | Alan hiç çıkarılamadı |
+| `referans_yok` | Referans hücresi boş, puanlanmadı |
+
+Atlanan (hiç satır üretilmeyen) fişler 9 boş alan olarak sayılır, puanlamanın
+dışında bırakılmaz.
+
+## Dağıtım
+
+### İlk kurulum
 
 ```bash
-cd /home/muhasebe/firmalar
+cd /srv/apps
 git clone https://github.com/smmmahmetyakar-design/fis-pdf-aktarim-server.git
 cd fis-pdf-aktarim-server
-```
-
-### 2. Build and Run
-
-```bash
-# First time setup
-docker build -t fis-pdf-aktarim-server:latest .
-docker run -d \
-    --name fis-pdf-aktarim \
-    --restart unless-stopped \
-    -p 8093:8093 \
-    -v /tmp/fis-uploads:/tmp/fis-uploads \
-    -v /tmp/fis-outputs:/tmp/fis-outputs \
-    fis-pdf-aktarim-server:latest
-```
-
-### 3. Update (via SSH)
-
-```bash
-ssh ahmet@dellserver
-cd /home/muhasebe/firmalar/fis-pdf-aktarim-server
 bash guncelle.sh
 ```
 
-## Testing
+### Güncelleme
 
-Check service health:
+PowerShell'den:
+
+```powershell
+ssh ahmet@umhserver
+```
+
+Sonra sunucuda:
+
 ```bash
-curl http://100.74.86.128:8093/health
+cd /srv/apps/fis-pdf-aktarim-server && bash guncelle.sh
 ```
 
-Expected response:
-```json
-{
-  "status": "ok",
-  "service": "Fiş PDF Aktarım Aracı",
-  "ocr_available": true,
-  "pdf_support": true
-}
-```
+Model veya ayar değiştirmek için tek seferlik:
 
-## API Endpoints
-
-### Upload & Process
-
-**POST** `/api/process`
-
-- Accepts: `multipart/form-data` with file uploads
-- Returns: JSON with CSV download URL and summary
-
-**Request:**
 ```bash
-curl -F "files=@receipt1.jpg" \
-     -F "files=@receipt2.jpg" \
-     http://100.74.86.128:8093/api/process
+VISION_MODEL=qwen3-vl:32b bash guncelle.sh
 ```
 
-**Response:**
-```json
-{
-  "success": true,
-  "summary": {
-    "extracted": 2,
-    "skipped": 0,
-    "skipped_details": []
-  },
-  "csv_filename": "fis_aktarim_20260922_143015.csv",
-  "csv_url": "/download/fis_aktarim_20260922_143015.csv"
-}
+## API
+
+### Fiş işleme
+
+**POST** `/api/process` — `multipart/form-data`
+
+| Alan | Açıklama |
+|---|---|
+| `files` | Bir veya daha fazla JPEG/PNG/PDF |
+| `engine` | `vision` veya `regex` (opsiyonel) |
+
+```bash
+curl -F "files=@fis1.jpg" -F "files=@fis2.jpg" -F "engine=vision" \
+     http://192.168.0.10:8093/api/process
 ```
 
-### Download CSV
+Yanıt: çıkarılan/atlanan sayısı, her fiş için alan değerleri ve modelin ham
+yanıtı, indirilebilir CSV adresi.
+
+### Motor karşılaştırma
+
+**POST** `/api/karsilastir` — `multipart/form-data`
+
+| Alan | Açıklama |
+|---|---|
+| `files` | Fiş dosyaları |
+| `referans` | Doğru değerleri içeren CSV (opsiyonel) |
+| `motorlar` | Virgülle ayrılmış motor listesi, varsayılan `regex,vision` |
+
+```bash
+curl -F "files=@fis1.jpg" -F "referans=@dogru.csv" \
+     http://192.168.0.10:8093/api/karsilastir
+```
+
+### CSV indirme
 
 **GET** `/download/{filename}`
 
-Returns the generated CSV file with proper encoding and delimiter.
-
-### Health Check
+### Sağlık kontrolü
 
 **GET** `/health`
 
-Returns service status and feature availability.
-
-## Troubleshooting
-
-### OCR Not Working
-- Ensure `tesseract-ocr` and `tesseract-ocr-tur` are installed in Docker
-- Check container logs: `docker logs fis-pdf-aktarim`
-
-### File Encoding Issues
-- Output always uses UTF-8 with BOM (utf-8-sig) for Turkish software compatibility
-- CSV delimiter is semicolon (;) per Turkish locale standard
-
-### Permission Errors
-- Ensure `/tmp/fis-uploads` and `/tmp/fis-outputs` directories exist and are writable
-
-```bash
-sudo mkdir -p /tmp/fis-uploads /tmp/fis-outputs
-sudo chmod 777 /tmp/fis-uploads /tmp/fis-outputs
+```json
+{
+  "status": "ok",
+  "version": "2.0.0",
+  "ocr_available": true,
+  "pdf_support": true,
+  "default_engine": "vision",
+  "vision": {
+    "available": true,
+    "url": "http://192.168.0.10:11434",
+    "model": "qwen3-vl:8b",
+    "message": "hazır",
+    "installed_models": ["qwen3-vl:8b", "qwen2.5:14b"]
+  }
+}
 ```
 
-## Integration
+## Sorun giderme
 
-### With Other Tools
+### Vision motoru kullanılamıyor
 
-This tool can be called from:
-- Web browser: http://100.74.86.128:8093
-- API requests: `/api/process` endpoint
-- Scripts: Use curl/Python requests to upload files
+`/health` çıktısındaki `vision.message` sebebi söyler:
 
-### Data Flow
+- **"Ollama'ya ulaşılamadı"** — Ollama kapalı veya sadece `127.0.0.1`'e bind
+  edilmiş. Container'dan host'un LAN IP'sine erişebilmek için
+  `OLLAMA_HOST=0.0.0.0` gerekir.
+- **"Model ... sunucuda yok"** — `ollama pull qwen3-vl:8b`. `installed_models`
+  alanı sunucudaki modelleri listeler.
+- **Zaman aşımı** — ilk çağrı modeli GPU'ya yüklediği için uzun sürer;
+  `VISION_KEEP_ALIVE` sayesinde sonraki fişler hızlıdır. Gerekirse
+  `VISION_TIMEOUT` artırılır.
 
-```
-Receipt Images
-       ↓
-   [Upload]
-       ↓
-   [OCR Extract]
-       ↓
-   [Parse Fields]
-       ↓
-   [Validate]
-       ↓
-   [CSV Export]
-       ↓
-   [Download/Import]
-```
+### Model tutarları yanlış okuyor
 
-## Directory Structure
+`VISION_NUM_CTX` çok küçükse görüntü sessizce kesilir ve model fişin yarısını
+görür. `MAX_IMAGE_EDGE` değerini büyütmek (ör. 2000) küçük puntoyu
+okunabilir yapar ama gecikmeyi artırır.
+
+### OCR çalışmıyor (regex motoru)
+
+- `tesseract-ocr` ve `tesseract-ocr-tur` Docker image'ında kurulu olmalı
+- Container günlükleri: `docker logs fis-pdf-aktarim`
+
+### Dosya kodlaması
+
+Çıktı her zaman UTF-8 BOM (`utf-8-sig`) ve `;` ayraçlı — Türkçe muhasebe
+yazılımlarıyla uyumlu.
+
+## Bilinen sınırlar
+
+- **regex motoru:** etiket ile tutar arasında 8'den fazla boşluk varsa
+  (`TUTAR          2350,00`) tutar alanları okunamaz. Vision motoru bundan
+  etkilenmez.
+- **Çoklu KDV:** 9 alanlı CSV tek KDV oranı taşır. Fişte birden fazla oran
+  varsa vision motoru en büyük paylı oranı yazar, KDV tutarlarını toplar ve
+  fişi "çoklu KDV — elle kontrol" olarak işaretler.
+- Her görüntü/sayfa tek fiş sayılır. Tek fotoğrafta yan yana iki fiş varsa
+  ayrı ayrı çekilmeli.
+
+## Dizin yapısı
 
 ```
 fis-pdf-aktarim-server/
-├── main.py              # FastAPI application
-├── Dockerfile          # Docker configuration
-├── requirements.txt    # Python dependencies
-├── guncelle.sh        # Update script
-├── README.md          # This file
-├── .gitignore         # Git ignore rules
-└── LICENSE
+├── main.py             # FastAPI uygulaması (iki motor + karşılaştırma)
+├── Dockerfile
+├── requirements.txt
+├── guncelle.sh         # Güncelleme betiği
+└── README.md
 ```
 
-## License
+## Lisans
 
 Internal use only.
